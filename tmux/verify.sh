@@ -436,6 +436,25 @@ tree="$(tmux -L "$socket" list-keys -T prefix s)"
 has "prefix s is the tree with the marks" "$tree" 'choose-tree -Zs -F'
 has "the session line lists the waiting windows" "$tree" '#{W:#{?#{==:#{@attention},wait}'
 same "the session line rendered" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{?#{==:#{@attention},wait},? #{window_name} ,}}#{W:#{?#{==:#{@attention},done},✓ #{window_name} ,}}')" "? tests ✓ editor "
+# The column of window counts follows the longest session name, however
+# long: the tree is opened by a real client (nested in an outer server) and
+# read off the screen: "(N) + name:", a space, the count in 2 columns.
+long=a-very-long-project-name@TASK-12345
+tmux -L "$socket" new-session -d -s "$long" -x 120 -y 24 -c "$work"
+tmux -L verify-outer -f /dev/null new-session -d -x 120 -y 24 "TMUX= tmux -L $socket attach -t $long"
+sleep 1
+tmux -L verify-outer send-keys C-b s
+tree_screen=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  tree_screen="$(tmux -L verify-outer capture-pane -p)"
+  [[ "$tree_screen" == *"$long:"* ]] && break
+  sleep 0.2
+done
+has "the tree is open" "$tree_screen" "$long:"
+columns="$(printf '%s\n' "$tree_screen" | awk '/^\([0-9]+\) [+-] / { print index($0, " windows") }' | sort -u | tr '\n' ' ')"
+same "the window counts in one column, after the longest name ($long)" "$columns" "$(( 6 + ${#long} + 1 + 1 + 2 + 1 )) "
+tmux -L verify-outer kill-server
+tmux -L "$socket" kill-session -t "$long"
 # Entering a window: done is seen and goes, wait stays until the agent answers.
 tmux -L "$socket" select-window -t shop:tests
 sleep 0.5
@@ -445,7 +464,143 @@ same "done gone on entering, wait kept" "$(TMUX="$asock,0,0" "$attention" list |
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" busy
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of billing:tests)" "$attention" clear
 same "busy and clear" "$(TMUX="$asock,0,0" "$attention" list | tr '\t\n' ' ;')" "shop tests busy;"
+has "the status bar: ⋯ at the working window" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{E:window-status-format}}')" 'tests#[fg=#89b4fa] ⋯'
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:editor)" "$attention" busy
+same "the current window: no ⋯ (the agent is in sight there), only ?" "$(tmux -L "$socket" display -p -t shop:editor '#{E:window-status-current-format}' | grep -c '⋯')" "0"
+has "the tree: the window line says it works" "$tree" '#{?#{==:#{@attention},busy},#[fg=#89b4fa]⋯ работает'
+has "the tree: the session line lists the working windows" "$tree" '#{W:#{?#{==:#{@attention},busy},#[fg=#89b4fa]⋯ '
+same "the session line rendered with a working window" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{?#{==:#{@attention},busy},⋯ #{window_name} ,}}')" "⋯ editor ⋯ tests "
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:editor)" "$attention" clear
 same "no counter without waiting windows" "$(TMUX="$asock,0,0" "$attention" status)" ""
+# done at the window in sight (a client with the focus shows it) is no news:
+# no ✓ there; without the focus it is; the focus back marks it seen. The
+# client is real, nested in an outer server; the focus comes as the
+# terminal sends it (ESC [ I / ESC [ O, focus-events on).
+tmux -L verify-outer -f /dev/null new-session -d -x 120 -y 24 "TMUX= tmux -L $socket attach -t shop"
+sleep 1
+tmux -L "$socket" select-window -t shop:server
+tmux -L verify-outer send-keys -l $'\e[I'
+sleep 0.5
+has "the client has the focus" "$(tmux -L "$socket" list-clients -F '#{client_flags}')" "focused"
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" done
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" done
+same "done: none at the window in sight, ✓ at the other" "$(TMUX="$asock,0,0" "$attention" list | sort | tr '\t\n' ' ;')" "shop tests done;"
+tmux -L verify-outer send-keys -l $'\e[O'
+sleep 0.5
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" done
+same "done without the focus: ✓" "$(TMUX="$asock,0,0" "$attention" list | sort | tr '\t\n' ' ;')" "shop server done;shop tests done;"
+tmux -L verify-outer send-keys -l $'\e[I'
+sleep 0.7
+same "the focus back: ✓ of the window in sight seen" "$(TMUX="$asock,0,0" "$attention" list | sort | tr '\t\n' ' ;')" "shop tests done;"
+# Tokens: -i reads the JSON of the hook, the context of the last answer of
+# the main agent (not a subagent) is read off the transcript in the
+# background. A # and a space in the path survive run-shell.
+transcript="$work/my #1 session.jsonl"
+cat > "$transcript" <<'JSONL'
+{"type":"user","message":{"content":"how is usage counted"}}
+{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":1318,"cache_read_input_tokens":96974,"output_tokens":213}}}
+{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":5,"cache_read_input_tokens":500000}}}
+{"type":"user","message":{"content":"a tool result that says \"usage\" too"}}
+{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tok
+JSONL
+jq -n --arg t "$transcript" '{hook_event_name: "PostToolUse", transcript_path: $t}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" busy -i -a claude
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(tmux -L "$socket" show -wv -t shop:tests @agent_tokens 2>/dev/null)" == 98k ]] && break; sleep 0.2; done
+same "tokens of the context: 2 + 1318 + 96974" "$(tmux -L "$socket" show -wv -t shop:tests @agent_tokens 2>/dev/null)" "98k"
+same "and the state as usual, the agent named" "$(tmux -L "$socket" display -p -t shop:tests '#{@attention} #{@agent}')" "busy claude"
+# Codex: event_msg token_count, input_tokens of the last request (the cache
+# is a part of them); an event without info later does not reset it.
+rollout="$work/rollout-2026-01-01T00-00-00-0001.jsonl"
+cat > "$rollout" <<'JSONL'
+{"type":"session_meta","payload":{"id":"0001","cwd":"/tmp/proj"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500000,"cached_input_tokens":480000,"output_tokens":9000,"total_tokens":509000},"last_token_usage":{"input_tokens":61234,"cached_input_tokens":60000,"output_tokens":300,"total_tokens":61534},"model_context_window":272000}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"usage"}]}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
+JSONL
+jq -n --arg t "$rollout" '{hook_event_name: "Stop", transcript_path: $t, model: "gpt-5"}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:editor)" "$attention" done -i -a codex
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens 2>/dev/null)" == 61k ]] && break; sleep 0.2; done
+same "codex: tokens of the last request" "$(tmux -L "$socket" display -p -t shop:editor '#{@agent} #{@agent_tokens}')" "codex 61k"
+# The answer reaches the transcript after the hook (Stop: about a second
+# later): the count is taken again.
+late="$work/late.jsonl"
+printf '{"type":"user","message":{"content":"hi"}}\n' > "$late"
+jq -n --arg t "$late" '{hook_event_name: "Stop", transcript_path: $t}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" done -i
+sleep 0.5
+printf '{"type":"assistant","message":{"usage":{"input_tokens":4200}}}\n' >> "$late"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [[ "$(tmux -L "$socket" show -wv -t shop:server @agent_tokens 2>/dev/null)" == 4k ]] && break; sleep 0.2; done
+same "an answer written after the hook is counted" "$(tmux -L "$socket" show -wv -t shop:server @agent_tokens 2>/dev/null)" "4k"
+printf '{"type":"assistant","message":{"usage":{"input_tokens":950}}}\n' > "$work/small.jsonl"
+printf '{"type":"assistant","message":{"usage":{"input_tokens":1234567}}}\n' > "$work/big.jsonl"
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/small.jsonl"
+same "tokens under a thousand" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "950"
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/big.jsonl"
+same "tokens over a million" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "1.2M"
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/missing.jsonl"
+same "no transcript: the old count stays" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "1.2M"
+# zsh reads a script as it runs: a background tokens (seconds long) whose
+# file is rewritten meanwhile (git pull, an edit) must not read on from its
+# old place in the new text and run pieces of it.
+cp "$attention" "$work/attention-copy"
+TMUX="$asock,0,0" "$work/attention-copy" tokens -t shop:editor "$work/big.jsonl" 2>"$work/rewrite.err" &
+copy_job=$!
+sleep 0.5
+{ sed -n 1,5p "$attention"; for i in $(seq 1 40); do echo "# a line that moves the rest of the file"; done; sed -n '6,$p' "$attention"; } > "$work/attention-longer"
+cat "$work/attention-longer" > "$work/attention-copy"
+copy_rc=0; wait "$copy_job" || copy_rc=$?
+same "the script rewritten under a running tokens: exit status" "$copy_rc" "0"
+same "the script rewritten under a running tokens: errors" "$(cat "$work/rewrite.err")" ""
+# What waits for the answer (-i at a request): the tool and its main
+# argument, or the text of the question; white space squeezed, a # doubled
+# (the tree draws #[...] as a style). wait remembers since when.
+printf '%s\n' '{"tool_name":"Edit","tool_input":{"file_path":"/w/proj/main.go"}}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" wait -i -a codex
+same "what waits: the file of an edit" "$(tmux -L "$socket" show -wv -t shop:server @attention_what)" "Edit: main.go"
+printf '%s\n' '{"message":"Pick a database"}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" wait -i -a codex
+same "what waits: the text of a question" "$(tmux -L "$socket" show -wv -t shop:server @attention_what)" "Pick a database"
+printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"go test ./...\n   -run X  #[fg=red]"}}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:server)" "$attention" wait -i -a codex
+same "what waits: a command in one line, # doubled" "$(tmux -L "$socket" show -wv -t shop:server @attention_what)" "Bash: go test ./... -run X ##[fg=red]"
+since="$(tmux -L "$socket" show -wv -t shop:server @attention_since)"
+(( $(date +%s) - since < 5 )) || { echo "wait: since $since, not now ($(date +%s))" >&2; exit 1; }
+# Subagents: counted inside tmux, so parallel hooks lose no step; never
+# below zero; a new turn starts from none.
+for _ in 1 2 3; do TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start & done
+wait
+same "three subagents started at once" "$(tmux -L "$socket" show -wv -t shop:tests @agent_subs)" "3"
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub stop
+same "one finished" "$(tmux -L "$socket" show -wv -t shop:tests @agent_subs)" "2"
+tmux -L verify-outer send-keys C-b s
+tree_screen=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  tree_screen="$(tmux -L verify-outer capture-pane -p)"
+  [[ "$tree_screen" == *"shop:"* ]] && break
+  sleep 0.2
+done
+tmux -L verify-outer send-keys Right
+sleep 0.5
+tree_screen="$(tmux -L verify-outer capture-pane -p)"
+since_shown="$(tmux -L "$socket" display -p -t shop:server '#{t/p:@attention_since}')"
+has "the tree: the icon of Claude Code, the tokens and the subagents at the working window" "$(printf '%s\n' "$tree_screen" | grep 'shop:')" "⋯   tests 98k ⇉2"
+has "the tree: the waiting window with the time it waits since" "$(printf '%s\n' "$tree_screen" | grep 'shop:')" "?   server $since_shown"
+has "the tree: the window line says what waits" "$(printf '%s\n' "$tree_screen" | grep ': server')" "? Bash: go test ./... -run X #[fg=red]  с $since_shown"
+has "the tree: the window line counts the subagents" "$(printf '%s\n' "$tree_screen" | grep ': tests')" "98k  ⇉2"
+has "the tree: the icon of Codex at the finished one" "$(printf '%s\n' "$tree_screen" | grep 'shop:')" "✓   editor 1.2M"
+for _ in 1 2 3; do TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub stop; done
+same "subagents never below zero" "$(tmux -L "$socket" show -wv -t shop:tests @agent_subs)" ""
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" turn -a claude
+same "a new turn: busy, no subagents" "$(tmux -L "$socket" display -p -t shop:tests '#{@attention} #{@agent_subs}')" "busy "
+has "the tree: the window line has the tokens" "$tree" '#{?@agent_tokens,  #[fg=#6c7086]#{@agent_tokens}'
+tmux -L verify-outer kill-server
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" clear
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" wait
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" clear
+same "clear: the tokens, the agent, the time, the request and the subagents go too" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent_tokens}#{@agent}#{@attention_since}#{@attention_what}#{@agent_subs}')" ""
+for w in editor server; do TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:$w)" "$attention" clear; done
 # ask: the permission prompt of an agent. No hook comes when it is
 # answered (the next one comes after the approved command has run), so
 # tmux watches the bottom rows of the pane, where the answers are; a line
@@ -482,18 +637,22 @@ if "$here/agent-hooks" --check claude "$settings" >/dev/null; then echo "check p
 "$here/agent-hooks" claude "$settings"
 "$here/agent-hooks" --check claude "$settings" || { echo "hooks missing after writing" >&2; exit 1; }
 "$here/agent-hooks" claude "$settings"
-same "foreign Stop hook kept, ours once" "$(jq -c '[.hooks.Stop[].hooks[0].command]' "$settings")" '["say done","~/.config/dotfiles/tmux/attention done"]'
+same "foreign Stop hook kept, ours once" "$(jq -c '[.hooks.Stop[].hooks[0].command]' "$settings")" '["say done","~/.config/dotfiles/tmux/attention done -i -a claude"]'
 same "the other settings untouched" "$(jq -r .theme "$settings")" "dark"
-same "permission prompts and questions: ask (wait until answered in the pane)" "$(jq -r '.hooks.Notification[0].matcher, .hooks.PermissionRequest[0].hooks[0].command' "$settings" | tr '\n' ';')" "elicitation_dialog|agent_needs_input;~/.config/dotfiles/tmux/attention ask;"
-same "a finished tool call: busy" "$(jq -r '.hooks.PostToolUse[0].hooks[0].command, .hooks.PostToolUseFailure[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ' ')" "busy busy "
-same "a turn done, a prompt busy, a session end clear" "$(jq -r '.hooks.Stop[1].hooks[0].command, .hooks.UserPromptSubmit[0].hooks[0].command, .hooks.SessionEnd[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ' ')" "done busy clear "
+same "claude events" "$(jq -r '.hooks | keys | join(" ")' "$settings")" "Elicitation ElicitationResult Notification PermissionRequest PostToolUse PostToolUseFailure PreToolUse SessionEnd SessionStart Stop StopFailure SubagentStart SubagentStop UserPromptSubmit"
+same "permission prompts and questions: ask (wait until answered in the pane)" "$(jq -r '.hooks.Notification[0].matcher, .hooks.PermissionRequest[0].hooks[0].command, .hooks.Elicitation[0].hooks[0].command' "$settings" | tr '\n' ';')" "elicitation_dialog|elicitation_url_dialog|agent_needs_input;~/.config/dotfiles/tmux/attention ask -i -a claude;~/.config/dotfiles/tmux/attention ask -i -a claude;"
+same "a finished tool call or question: busy" "$(jq -r '.hooks.PostToolUse[0].hooks[0].command, .hooks.PostToolUseFailure[0].hooks[0].command, .hooks.ElicitationResult[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "busy -a claude;busy -a claude;busy -a claude;"
+same "a turn done (an API error too), a prompt a new turn, a session end clear" "$(jq -r '.hooks.Stop[1].hooks[0].command, .hooks.StopFailure[0].hooks[0].command, .hooks.UserPromptSubmit[0].hooks[0].command, .hooks.SessionEnd[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "done -i -a claude;done -i -a claude;turn -a claude;clear -a claude;"
+same "the tokens are counted where a new answer was written" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i "))) | .key] | sort | join(" ")' "$settings")" "Elicitation Notification PermissionRequest PreToolUse SessionStart Stop StopFailure"
+same "subagents counted" "$(jq -r '.hooks.SubagentStart[0].hooks[0].command, .hooks.SubagentStop[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "sub start -a claude;sub stop -a claude;"
 # Codex: the same events in ~/.codex/hooks.json, Interrupt instead of Notification; a missing file is created.
 codex_hooks="$work/codex/hooks.json"
 mkdir -p "$work/codex"
 "$here/agent-hooks" codex "$codex_hooks"
 "$here/agent-hooks" --check codex "$codex_hooks" || { echo "codex hooks missing after writing" >&2; exit 1; }
 same "codex events" "$(jq -r '.hooks | keys | join(" ")' "$codex_hooks")" "Interrupt PermissionRequest PostToolUse PreToolUse SessionEnd SessionStart Stop UserPromptSubmit"
-same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait done "
+same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait -i -a codex done -a codex "
+same "codex: the tokens are counted where a new answer was written" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i "))) | .key] | sort | join(" ")' "$codex_hooks")" "PermissionRequest PreToolUse SessionStart Stop"
 if "$here/agent-hooks" --check cursor "$codex_hooks" 2>/dev/null; then echo "an unknown agent must be refused" >&2; exit 1; fi
 echo "ATTENTION_OK"
 
@@ -530,7 +689,11 @@ tmux -L "$socket" new-session -d -s mono -n editor -x 120 -y 30 -c "$work"
 tmux -L "$socket" split-window -d -h -t mono:editor -c "$work"
 asock="$(tmux -L "$socket" display -p '#{socket_path}')"
 export XDG_STATE_HOME="$work/state"
-TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" wait
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" wait -a codex
+tmux -L "$socket" set-option -w -t shop:tests @agent_tokens 61k
+tmux -L "$socket" set-option -w -t shop:tests @attention_what 'Bash: make test'
+tmux -L "$socket" set-option -w -t shop:tests @agent_subs 2
+view_since="$(tmux -L "$socket" show -wv -t shop:tests @attention_since)"
 mono_layout="$(tmux -L "$socket" display -p -t mono:editor '#{window_layout}')"
 has "prefix S toggles the view" "$(tmux -L "$socket" list-keys -T prefix S)" 'view toggle'
 has "status-right names the view" "$(tmux -L "$socket" show -gv status-right)" 'view status'
@@ -546,6 +709,7 @@ TMUX="$asock,0,0" "$view" back
 same "back: every window in its session at its index, the stubs gone, the view gone" "$(tmux -L "$socket" list-windows -a -F '#{session_name}:#{window_index}=#{window_name}:#{window_panes}' | tr '\n' ' ')" "billing:1=tests:1 mono:1=editor:2 shop:1=editor:1 shop:2=server:1 shop:3=tests:1 "
 same "the layout of a split window is back" "$(tmux -L "$socket" display -p -t mono:editor '#{window_layout}')" "$mono_layout"
 same "the attention mark is back" "$(tmux -L "$socket" show -wv -t shop:tests @attention)" "wait"
+same "the agent, its tokens, the request, the time and the subagents are back" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent} #{@agent_tokens} #{@attention_what} #{@attention_since} #{@agent_subs}')" "codex 61k Bash: make test $view_since 2"
 same "no origin marks left on the panes" "$(tmux -L "$socket" list-panes -a -F '#{@view_origin}' | tr -d '\n')" ""
 [[ -f "$work/state/dev/view" ]] && { echo "the record must go with the view" >&2; exit 1; }
 # From the tree: the marks come one by one, the view is built when they stop.

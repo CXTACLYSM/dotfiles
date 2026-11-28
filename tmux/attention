@@ -5,7 +5,11 @@
 # сессий (prefix s), статус-бар текущей сессии и счётчик справа.
 #
 #   attention wait|done|busy [-t ЦЕЛЬ]  состояние окна панели $TMUX_PANE
-#                                       (хук запущен внутри панели) или ЦЕЛИ
+#                                       (хук запущен внутри панели) или ЦЕЛИ;
+#                                       wait и done помнят время
+#                                       (@attention_since: «с 14:05» в дереве)
+#   attention turn [-t ЦЕЛЬ]            новый ход (ваш запрос): busy, счётчик
+#                                       субагентов — с нуля
 #   attention ask [-t ЦЕЛЬ]             wait на время запроса в панели: в фоне
 #                                       tmux смотрит на нижние строки панели
 #                                       (там варианты ответа) и, когда они
@@ -14,7 +18,12 @@
 #                                       нет: следующий хук приходит, когда
 #                                       одобренная команда уже отработала
 #   attention watch -t ЦЕЛЬ ID          сам наблюдатель (его запускает ask)
-#   attention clear [-t ЦЕЛЬ]           снять метку (агент закрыт)
+#   attention sub start|stop [-t ЦЕЛЬ]  субагент запущен / закончил → счётчик
+#                                       @agent_subs («⇉2» в дереве); счёт
+#                                       внутри tmux (set-option -F), без гонок
+#                                       параллельных хуков
+#   attention clear [-t ЦЕЛЬ]           снять метку, значок, токены, время,
+#                                       запрос и субагентов (агент закрыт)
 #   attention seen [-t ЦЕЛЬ]            вход в окно: done гаснет, wait остаётся —
 #                                       подтверждение ещё не дано
 #   attention status                    сегмент status-right: «? N» — сколько
@@ -22,30 +31,83 @@
 #                                       пусто, если ни одно
 #   attention list                      окна с метками: сессия, окно, состояние
 #                                       (TSV; для проверок и списков)
+#   attention tokens -t ЦЕЛЬ ЖУРНАЛ     заполненность контекста по журналу
+#                                       Claude Code или Codex (JSONL) → опция
+#                                       окна @agent_tokens («98k»); её
+#                                       показывает дерево prefix s
+#
+# -a АГЕНТ у wait|ask|done|busy|turn: какой агент в окне (claude, codex) →
+# опция @agent; дерево prefix s рисует его значок. -i: на stdin — JSON
+# хука; из него берётся transcript_path, и tokens считается в фоне
+# сервера tmux — хук не ждёт; у wait и ask ещё — что ждёт ответа
+# (@attention_what: «Bash: go test ./...», файл правки, текст вопроса).
 #
 # Вне tmux (нет $TMUX_PANE и -t) команда ничего не делает и не шумит: тот
-# же хук работает и в терминале без tmux. Ввод (JSON хука) не читается.
+# же хук работает и в терминале без tmux. Без -i ввод не читается.
 #
 # Состояния: wait — нужен человек (разрешение, вопрос); done — ход
 # закончен, есть что прочитать; busy — работает. Снимает wait агент
 # (следующий хук) или, после ask, ответ в самой панели — не вход в окно.
+# done окну, на которое смотрят (оно открыто в клиенте с фокусом), не
+# ставится: конец хода и так виден; ✓ гаснет и при возврате фокуса в
+# терминал (хук client-focus-in в tmux.conf).
 
 emulate -L zsh
 path=(/opt/homebrew/bin /usr/local/bin $path)
 typeset -U path
 
 command=${1-}
-[[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|clear|seen|status|list"; exit 2 }
+[[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|turn|sub|clear|seen|status|list"; exit 2 }
 shift
 
-target=${TMUX_PANE-} id=
+target=${TMUX_PANE-} arg= input=0 agent=
 while (( $# )); do
   case $1 in
     -t) target=$2; shift 2 ;;
-    *) if [[ $command == watch && -z $id ]]; then id=$1; shift
+    -i) input=1; shift ;;
+    -a) agent=$2; shift 2 ;;
+    *) if [[ $command == (watch|tokens|sub) && -z $arg ]]; then arg=$1; shift
        else print -u2 -r -- "attention: лишний аргумент $1"; exit 2; fi ;;
   esac
 done
+id=$arg
+
+zmodload zsh/zselect zsh/datetime
+
+if [[ -n $agent && -n $target && $command == (wait|ask|done|busy|turn) ]]; then
+  tmux set-option -w -t "$target" @agent $agent 2>/dev/null
+fi
+
+# JSON хука: журнал и — для запроса — что ждёт ответа: инструмент и его
+# главный аргумент (команда, имя файла, адрес, шаблон) или текст вопроса.
+# Пробелы и переводы строк сжаты; обрезает дерево.
+if (( input )) && [[ -n $target ]]; then
+  fields=("${(@f)$(jq -r '
+    def clip: tostring | gsub("\\s+"; " ") | .[0:200];
+    (.transcript_path // ""),
+    (if .tool_name then
+       .tool_name + ((.tool_input // {})
+         | (.command // (.file_path | if . then split("/") | last else null end)
+            // .url // .pattern // .query // .path // .description)
+         | if . == null then "" else ": " + clip end)
+     elif .message then .message | clip
+     else "" end)' 2>/dev/null)}")
+  transcript=${fields[1]-} what=${fields[2]-}
+  # Токены — в фоне сервера tmux, как наблюдатель ask. run-shell раскрывает
+  # форматы (#{…}) в команде: # в пути удваивается.
+  if [[ -n $transcript ]]; then
+    transcript=${(q)transcript}
+    tmux run-shell -b "${(q)0:A} tokens -t ${(q)target} ${transcript//\#/##}" 2>/dev/null || true
+  fi
+  # Дерево рисует значение со стилями: #[…] в команде стало бы цветом, ## — #.
+  if [[ $command == (wait|ask) ]]; then
+    if [[ -n $what ]]; then
+      tmux set-option -w -t "$target" @attention_what "${what//\#/##}" 2>/dev/null
+    else
+      tmux set-option -wu -t "$target" @attention_what 2>/dev/null
+    fi
+  fi
+fi
 
 # Строки ответа запроса — внизу панели (у Claude Code: варианты 1–4,
 # пустая строка, «Esc to cancel»); выше может мигать строка вызова.
@@ -56,13 +118,42 @@ bottom() {
   local -a rows=("${(@f)screen}")
   print -r -- "${(F)rows[-$answer_rows,-1]}"
 }
-zmodload zsh/zselect zsh/datetime
 pause() { zselect -t $1 2>/dev/null || true }   # сотые доли секунды
 
+# Клиент с фокусом (focus-events on) сейчас показывает окно ЦЕЛИ.
+looking() {
+  local window
+  window=$(tmux display-message -p -t "$target" '#{window_id}' 2>/dev/null)
+  [[ -n $window ]] || return 1
+  tmux list-clients -F '#{client_flags} #{window_id}' 2>/dev/null |
+    grep -q -E "(^|,)focused(,| ).* $window\$"
+}
+
+# Всё ниже — один блок с exit внутри: zsh читает скрипт по ходу работы, и
+# фоновый tokens или watch (живут секунды), дочитав старое место
+# переписанного файла (git pull, правка), исполнил бы обрывки. Блок
+# разбирается целиком до запуска — дальше файл не читается.
+{
 case $command in
-  wait|done|busy)
+  done)
     [[ -n $target ]] || exit 0
-    tmux set-option -w -t "$target" @attention $command 2>/dev/null || exit 0
+    if looking; then
+      tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
+    else
+      tmux set-option -w -t "$target" @attention done \; \
+        set-option -w -t "$target" @attention_since $EPOCHSECONDS 2>/dev/null || exit 0
+    fi
+    tmux refresh-client -S 2>/dev/null || true
+    ;;
+  wait|busy|turn)
+    [[ -n $target ]] || exit 0
+    case $command in
+      wait) tmux set-option -w -t "$target" @attention wait \; \
+              set-option -w -t "$target" @attention_since $EPOCHSECONDS 2>/dev/null || exit 0 ;;
+      busy) tmux set-option -w -t "$target" @attention busy 2>/dev/null || exit 0 ;;
+      turn) tmux set-option -w -t "$target" @attention busy \; \
+              set-option -wu -t "$target" @agent_subs 2>/dev/null || exit 0 ;;
+    esac
     # The status bar at once, not at the next status-interval; no client
     # attached (tests, a detached server) is not an error.
     tmux refresh-client -S 2>/dev/null || true
@@ -70,8 +161,9 @@ case $command in
   ask)
     [[ -n $target ]] || exit 0
     id=$EPOCHREALTIME
-    tmux set-option -w -t "$target" @attention wait 2>/dev/null || exit 0
-    tmux set-option -w -t "$target" @attention_ask $id 2>/dev/null
+    tmux set-option -w -t "$target" @attention wait \; \
+      set-option -w -t "$target" @attention_since $EPOCHSECONDS \; \
+      set-option -w -t "$target" @attention_ask $id 2>/dev/null || exit 0
     tmux refresh-client -S 2>/dev/null || true
     # Наблюдатель живёт в сервере tmux, а не в процессе хука: агент ждёт
     # конца хука и может убить его потомков.
@@ -107,7 +199,51 @@ case $command in
   clear)
     [[ -n $target ]] || exit 0
     tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
+    for option in @agent_tokens @agent @attention_since @attention_what @attention_ask @agent_subs; do
+      tmux set-option -wu -t "$target" $option 2>/dev/null
+    done
     tmux refresh-client -S 2>/dev/null || true
+    ;;
+  sub)
+    [[ -n $target ]] || exit 0
+    # Счёт — форматом внутри сервера: параллельные субагенты стартуют
+    # хуками одновременно, чтение и запись из скрипта потеряли бы шаги.
+    case $arg in
+      start) tmux set-option -w -F -t "$target" @agent_subs '#{e|+:#{?@agent_subs,#{@agent_subs},0},1}' 2>/dev/null ;;
+      stop)  tmux set-option -w -F -t "$target" @agent_subs '#{?#{e|>:#{?@agent_subs,#{@agent_subs},0},1},#{e|-:#{@agent_subs},1},}' 2>/dev/null ;;
+      *) print -u2 -r -- "attention: sub start|stop"; exit 2 ;;
+    esac
+    tmux refresh-client -S 2>/dev/null || true
+    ;;
+  tokens)
+    [[ -n $target && -r $arg ]] || exit 0
+    # Контекст запроса — у последнего ответа основного агента. Claude Code:
+    # запись assistant не субагента, новые токены + записанные в кеш +
+    # прочитанные из кеша. Codex: event_msg token_count, input_tokens
+    # последнего запроса (кеш входит в них). Хвоста журнала хватает;
+    # строка, обрезанная хвостом, не разберётся и пропустится. Ответ
+    # попадает в журнал уже после хука (у Claude Stop — через ~секунду):
+    # счёт сразу, через 1 и через 3 с.
+    count() {
+      local n label tenths
+      n=$(tail -c 2000000 -- "$arg" | grep -E '"usage"|"token_count"' | jq -R -r '
+            try fromjson catch empty
+            | if .type == "assistant" and (.isSidechain | not) and .message.usage != null then
+                .message.usage
+                | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)
+              elif .type == "event_msg" and .payload.type == "token_count" then
+                .payload.info.last_token_usage.input_tokens // empty
+              else empty end' 2>/dev/null | tail -1)
+      [[ $n == <-> ]] || return 0
+      if (( n < 1000 )); then label=$n
+      elif (( n < 999500 )); then label=$(( (n + 500) / 1000 ))k
+      else tenths=$(( (n + 50000) / 100000 )); label=$(( tenths / 10 )).$(( tenths % 10 ))M
+      fi
+      tmux set-option -w -t "$target" @agent_tokens $label 2>/dev/null
+    }
+    count
+    pause 100; count
+    pause 200; count
     ;;
   seen)
     [[ -n $target ]] || exit 0
@@ -125,3 +261,5 @@ case $command in
   *)
     print -u2 -r -- "attention: неизвестная команда $command"; exit 2 ;;
 esac
+exit
+}
