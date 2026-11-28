@@ -6,6 +6,14 @@
 #
 #   attention wait|done|busy [-t ЦЕЛЬ]  состояние окна панели $TMUX_PANE
 #                                       (хук запущен внутри панели) или ЦЕЛИ
+#   attention ask [-t ЦЕЛЬ]             wait на время запроса в панели: в фоне
+#                                       tmux смотрит на нижние строки панели
+#                                       (там варианты ответа) и, когда они
+#                                       сменились — ответ дан, — ставит busy.
+#                                       Своего события «ответили» у агентов
+#                                       нет: следующий хук приходит, когда
+#                                       одобренная команда уже отработала
+#   attention watch -t ЦЕЛЬ ID          сам наблюдатель (его запускает ask)
 #   attention clear [-t ЦЕЛЬ]           снять метку (агент закрыт)
 #   attention seen [-t ЦЕЛЬ]            вход в окно: done гаснет, wait остаётся —
 #                                       подтверждение ещё не дано
@@ -19,24 +27,37 @@
 # же хук работает и в терминале без tmux. Ввод (JSON хука) не читается.
 #
 # Состояния: wait — нужен человек (разрешение, вопрос); done — ход
-# закончен, есть что прочитать; busy — работает. Снимает wait только сам
-# агент, когда ответ получен (следующий хук), не вход в окно.
+# закончен, есть что прочитать; busy — работает. Снимает wait агент
+# (следующий хук) или, после ask, ответ в самой панели — не вход в окно.
 
 emulate -L zsh
 path=(/opt/homebrew/bin /usr/local/bin $path)
 typeset -U path
 
 command=${1-}
-[[ -n $command ]] || { print -u2 -r -- "attention: wait|done|busy|clear|seen|status|list"; exit 2 }
+[[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|clear|seen|status|list"; exit 2 }
 shift
 
-target=${TMUX_PANE-}
+target=${TMUX_PANE-} id=
 while (( $# )); do
   case $1 in
     -t) target=$2; shift 2 ;;
-    *) print -u2 -r -- "attention: лишний аргумент $1"; exit 2 ;;
+    *) if [[ $command == watch && -z $id ]]; then id=$1; shift
+       else print -u2 -r -- "attention: лишний аргумент $1"; exit 2; fi ;;
   esac
 done
+
+# Строки ответа запроса — внизу панели (у Claude Code: варианты 1–4,
+# пустая строка, «Esc to cancel»); выше может мигать строка вызова.
+answer_rows=6
+bottom() {
+  local screen
+  screen=$(tmux capture-pane -p -t "$target" 2>/dev/null) || return 1   # панели нет
+  local -a rows=("${(@f)screen}")
+  print -r -- "${(F)rows[-$answer_rows,-1]}"
+}
+zmodload zsh/zselect zsh/datetime
+pause() { zselect -t $1 2>/dev/null || true }   # сотые доли секунды
 
 case $command in
   wait|done|busy)
@@ -45,6 +66,43 @@ case $command in
     # The status bar at once, not at the next status-interval; no client
     # attached (tests, a detached server) is not an error.
     tmux refresh-client -S 2>/dev/null || true
+    ;;
+  ask)
+    [[ -n $target ]] || exit 0
+    id=$EPOCHREALTIME
+    tmux set-option -w -t "$target" @attention wait 2>/dev/null || exit 0
+    tmux set-option -w -t "$target" @attention_ask $id 2>/dev/null
+    tmux refresh-client -S 2>/dev/null || true
+    # Наблюдатель живёт в сервере tmux, а не в процессе хука: агент ждёт
+    # конца хука и может убить его потомков.
+    tmux run-shell -b "${(q)0:A} watch -t ${(q)target} ${(q)id}" 2>/dev/null || true
+    ;;
+  watch)
+    [[ -n $target && -n $id ]] || exit 2
+    asked() {
+      [[ $(tmux show-options -wv -t "$target" @attention 2>/dev/null) == wait &&
+         $(tmux show-options -wv -t "$target" @attention_ask 2>/dev/null) == $id ]]
+    }
+    # Запрос рисуется уже после хука: снимок — когда низ панели устоялся.
+    was= now=
+    pause 100
+    was=$(bottom) || exit 0
+    for _ in {1..10}; do
+      pause 50
+      now=$(bottom) || exit 0
+      [[ $now == $was ]] && break
+      was=$now
+    done
+    while asked; do
+      pause 50
+      # Пустой низ — тоже перемена: экран очищают перед новым выводом.
+      now=$(bottom) || exit 0
+      if [[ $now != $was ]]; then
+        asked && tmux set-option -w -t "$target" @attention busy 2>/dev/null
+        tmux refresh-client -S 2>/dev/null || true
+        exit 0
+      fi
+    done
     ;;
   clear)
     [[ -n $target ]] || exit 0

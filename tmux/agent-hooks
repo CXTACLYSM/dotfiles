@@ -5,13 +5,18 @@
 # записи с командами):
 #
 #   claude   ~/.claude/settings.json — Claude Code; PermissionRequest и
-#            Notification (permission_prompt, elicitation_dialog,
-#            agent_needs_input) → wait; UserPromptSubmit, PreToolUse,
-#            SessionStart → busy; Stop → done; SessionEnd → clear.
+#            Notification (elicitation_dialog, agent_needs_input) → ask
+#            (wait, пока в панели не ответили); UserPromptSubmit,
+#            PreToolUse, PostToolUse, PostToolUseFailure, SessionStart →
+#            busy; Stop → done; SessionEnd → clear. permission_prompt не
+#            нужен: это таймер через ~6 с после того же PermissionRequest.
 #            Настройки перечитываются на лету.
-#   codex    ~/.codex/hooks.json — Codex CLI; те же события без
-#            Notification, плюс Interrupt → done. Codex исполняет только
-#            доверенные хуки: после установки — /hooks в Codex, подтвердить.
+#   codex    ~/.codex/hooks.json — Codex CLI; PermissionRequest → wait (без
+#            наблюдателя: экран его запроса не проверен), PostToolUse и
+#            остальные — как у Claude, без Notification и
+#            PostToolUseFailure, плюс Interrupt → done. Codex исполняет
+#            только доверенные хуки: после установки — /hooks в Codex,
+#            подтвердить.
 #
 #   agent-hooks АГЕНТ ФАЙЛ           вписать хуки (файл создаётся, если нет);
 #                                    свои прежние записи заменяются, чужие
@@ -37,13 +42,16 @@ hooks_json() {
       SessionStart:      [ hook("busy") ],
       UserPromptSubmit:  [ hook("busy") ],
       PreToolUse:        [ hook("busy") ],
-      PermissionRequest: [ hook("wait") ],
+      PostToolUse:       [ hook("busy") ],
       Stop:              [ hook("done") ],
       SessionEnd:        [ hook("clear") ]
     }
     + (if $agent == "claude" then
-        { Notification: [ hook("wait") + { matcher: "permission_prompt|elicitation_dialog|agent_needs_input" } ] }
+        { PermissionRequest:  [ hook("ask") ],
+          PostToolUseFailure: [ hook("busy") ],
+          Notification: [ hook("ask") + { matcher: "elicitation_dialog|agent_needs_input" } ] }
        else
+        { PermissionRequest: [ hook("wait") ] } +
         { Interrupt: [ hook("done") ] }
        end)'
 }

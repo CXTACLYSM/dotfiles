@@ -446,6 +446,34 @@ TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" busy
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of billing:tests)" "$attention" clear
 same "busy and clear" "$(TMUX="$asock,0,0" "$attention" list | tr '\t\n' ' ;')" "shop tests busy;"
 same "no counter without waiting windows" "$(TMUX="$asock,0,0" "$attention" status)" ""
+# ask: the permission prompt of an agent. No hook comes when it is
+# answered (the next one comes after the approved command has run), so
+# tmux watches the bottom rows of the pane, where the answers are; a line
+# above them blinks while the prompt waits (as in Claude Code).
+fake="$work/fake-prompt"
+cat > "$fake" <<'PROMPT'
+#!/bin/zsh
+export LC_ALL=C
+( while :; do printf '\e[1;1H* run'; sleep 0.2; printf '\e[1;1H  run'; sleep 0.2; done ) &
+printf '\e[2J\e[3;1HDo you want to proceed?\n 1. Yes\n 2. No\n\n Esc to cancel'
+read -k1
+kill $!
+printf '\e[2J\e[1;1Hrunning'
+sleep 60
+PROMPT
+chmod +x "$fake"
+tmux -L "$socket" new-window -d -t shop -n agent "$fake"
+sleep 0.5
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:agent)" "$attention" ask
+sleep 2.5
+same "the prompt waits: the mark stays though a line above it blinks" "$(tmux -L "$socket" show -wv -t shop:agent @attention)" "wait"
+tmux -L "$socket" send-keys -t shop:agent 1
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(tmux -L "$socket" show -wv -t shop:agent @attention)" == busy ]] && break; sleep 0.2; done
+same "answered in the pane: busy within a second, before any hook" "$(tmux -L "$socket" show -wv -t shop:agent @attention)" "busy"
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:agent)" "$attention" wait
+tmux -L "$socket" send-keys -t shop:agent x
+sleep 1.5
+same "a plain wait is not watched" "$(tmux -L "$socket" show -wv -t shop:agent @attention)" "wait"
 tmux -L "$socket" kill-server
 # The hooks of Claude Code: written once, foreign hooks kept, idempotent.
 settings="$work/claude-settings.json"
@@ -456,14 +484,15 @@ if "$here/agent-hooks" --check claude "$settings" >/dev/null; then echo "check p
 "$here/agent-hooks" claude "$settings"
 same "foreign Stop hook kept, ours once" "$(jq -c '[.hooks.Stop[].hooks[0].command]' "$settings")" '["say done","~/.config/dotfiles/tmux/attention done"]'
 same "the other settings untouched" "$(jq -r .theme "$settings")" "dark"
-same "permission prompts and questions mark wait" "$(jq -r '.hooks.Notification[0].matcher, .hooks.PermissionRequest[0].hooks[0].command' "$settings" | tr '\n' ';')" "permission_prompt|elicitation_dialog|agent_needs_input;~/.config/dotfiles/tmux/attention wait;"
+same "permission prompts and questions: ask (wait until answered in the pane)" "$(jq -r '.hooks.Notification[0].matcher, .hooks.PermissionRequest[0].hooks[0].command' "$settings" | tr '\n' ';')" "elicitation_dialog|agent_needs_input;~/.config/dotfiles/tmux/attention ask;"
+same "a finished tool call: busy" "$(jq -r '.hooks.PostToolUse[0].hooks[0].command, .hooks.PostToolUseFailure[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ' ')" "busy busy "
 same "a turn done, a prompt busy, a session end clear" "$(jq -r '.hooks.Stop[1].hooks[0].command, .hooks.UserPromptSubmit[0].hooks[0].command, .hooks.SessionEnd[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ' ')" "done busy clear "
 # Codex: the same events in ~/.codex/hooks.json, Interrupt instead of Notification; a missing file is created.
 codex_hooks="$work/codex/hooks.json"
 mkdir -p "$work/codex"
 "$here/agent-hooks" codex "$codex_hooks"
 "$here/agent-hooks" --check codex "$codex_hooks" || { echo "codex hooks missing after writing" >&2; exit 1; }
-same "codex events" "$(jq -r '.hooks | keys | join(" ")' "$codex_hooks")" "Interrupt PermissionRequest PreToolUse SessionEnd SessionStart Stop UserPromptSubmit"
+same "codex events" "$(jq -r '.hooks | keys | join(" ")' "$codex_hooks")" "Interrupt PermissionRequest PostToolUse PreToolUse SessionEnd SessionStart Stop UserPromptSubmit"
 same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait done "
 if "$here/agent-hooks" --check cursor "$codex_hooks" 2>/dev/null; then echo "an unknown agent must be refused" >&2; exit 1; fi
 echo "ATTENTION_OK"
