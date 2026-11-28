@@ -10,6 +10,9 @@
 #                                       (@attention_since: «с 14:05» в дереве)
 #   attention turn [-t ЦЕЛЬ]            новый ход (ваш запрос): busy, счётчик
 #                                       субагентов — с нуля
+#   attention start [-t ЦЕЛЬ]           агент запущен и ждёт ввода: без метки
+#                                       (с -a и -i — сразу значок и токены
+#                                       продолженной сессии)
 #   attention ask [-t ЦЕЛЬ]             wait на время запроса в панели: в фоне
 #                                       tmux смотрит на нижние строки панели
 #                                       (там варианты ответа) и, когда они
@@ -36,7 +39,7 @@
 #                                       окна @agent_tokens («98k»); её
 #                                       показывает дерево prefix s
 #
-# -a АГЕНТ у wait|ask|done|busy|turn: какой агент в окне (claude, codex) →
+# -a АГЕНТ у wait|ask|done|busy|turn|start: какой агент в окне (claude, codex) →
 # опция @agent; дерево prefix s рисует его значок. -i: на stdin — JSON
 # хука; из него берётся transcript_path, и tokens считается в фоне
 # сервера tmux — хук не ждёт; у wait и ask ещё — что ждёт ответа
@@ -57,7 +60,7 @@ path=(/opt/homebrew/bin /usr/local/bin $path)
 typeset -U path
 
 command=${1-}
-[[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|turn|sub|clear|seen|status|list"; exit 2 }
+[[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|turn|start|sub|clear|seen|status|list"; exit 2 }
 shift
 
 target=${TMUX_PANE-} arg= input=0 agent=
@@ -74,7 +77,7 @@ id=$arg
 
 zmodload zsh/zselect zsh/datetime
 
-if [[ -n $agent && -n $target && $command == (wait|ask|done|busy|turn) ]]; then
+if [[ -n $agent && -n $target && $command == (wait|ask|done|busy|turn|start) ]]; then
   tmux set-option -w -t "$target" @agent $agent 2>/dev/null
 fi
 
@@ -195,6 +198,11 @@ case $command in
         exit 0
       fi
     done
+    ;;
+  start)
+    [[ -n $target ]] || exit 0
+    tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
+    tmux refresh-client -S 2>/dev/null || true
     ;;
   clear)
     [[ -n $target ]] || exit 0

@@ -593,7 +593,47 @@ same "subagents never below zero" "$(tmux -L "$socket" show -wv -t shop:tests @a
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" turn -a claude
 same "a new turn: busy, no subagents" "$(tmux -L "$socket" display -p -t shop:tests '#{@attention} #{@agent_subs}')" "busy "
+# A session started (or resumed): the agent waits for input, so no mark,
+# but its icon and the tokens of a resumed session come at once.
+tmux -L "$socket" set-option -wu -t shop:tests @agent_tokens
+jq -n --arg t "$transcript" '{hook_event_name: "SessionStart", source: "resume", transcript_path: $t}' |
+  TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" start -i -a claude
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(tmux -L "$socket" show -wv -t shop:tests @agent_tokens 2>/dev/null)" == 98k ]] && break; sleep 0.2; done
+same "a session started: no mark, the icon and the tokens at once" "$(tmux -L "$socket" display -p -t shop:tests '#{@attention}|#{@agent}|#{@agent_tokens}')" "|claude|98k"
 has "the tree: the window line has the tokens" "$tree" '#{?@agent_tokens,  #[fg=#6c7086]#{@agent_tokens}'
+# The ✓ seen (entering the window) leaves the agent in the session line,
+# quiet: its icon, name and tokens, until the agent is closed.
+tmux -L verify-outer send-keys q
+tmux -L "$socket" select-window -t shop:editor
+sleep 0.7
+same "entering: the ✓ of the agent window seen" "$(tmux -L "$socket" show -wv -t shop:editor @attention 2>/dev/null)" ""
+tmux -L verify-outer send-keys C-b s
+sleep 0.6
+tree_screen="$(tmux -L verify-outer capture-pane -p)"
+has "the tree: the agent without a mark, its icon and tokens, stays in the session line" "$(printf '%s\n' "$tree_screen" | grep 'shop:')" "    editor 1.2M"
+if printf '%s\n' "$tree_screen" | grep 'shop:' | grep -q "✓   editor"; then echo "the seen ✓ is still drawn" >&2; exit 1; fi
+# An agent started before its hooks named it (no @agent yet) is known by
+# the process of a pane, any pane of the window: claude* or codex*. A tiny
+# program that only waits stands for them (copies of system programs are
+# killed by macOS, a link shows the name of its target).
+if command -v cc >/dev/null 2>&1; then
+  mkdir -p "$work/agents"
+  printf '#include <unistd.h>\nint main(void) { for (;;) pause(); }\n' > "$work/agents/wait.c"
+  cc -o "$work/agents/claude.exe" "$work/agents/wait.c"
+  cp "$work/agents/claude.exe" "$work/agents/codex"
+  tmux -L "$socket" new-session -d -s legacy -n old -x 120 -y 24 "$work/agents/claude.exe"
+  tmux -L "$socket" new-window -d -t legacy -n cx -c "$work"
+  tmux -L "$socket" split-window -d -t legacy:cx "$work/agents/codex"
+  sleep 0.5
+  tmux -L verify-outer send-keys q
+  tmux -L verify-outer send-keys C-b s
+  sleep 0.6
+  tree_screen="$(tmux -L verify-outer capture-pane -p)"
+  has "the tree: agents known by their processes" "$(printf '%s\n' "$tree_screen" | grep 'legacy:')" "windows    old    cx"
+  tmux -L "$socket" kill-session -t legacy
+else
+  echo "  cc not found: the agent known by its process not checked"
+fi
 tmux -L verify-outer kill-server
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" clear
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start
@@ -644,6 +684,7 @@ same "permission prompts and questions: ask (wait until answered in the pane)" "
 same "a finished tool call or question: busy" "$(jq -r '.hooks.PostToolUse[0].hooks[0].command, .hooks.PostToolUseFailure[0].hooks[0].command, .hooks.ElicitationResult[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "busy -a claude;busy -a claude;busy -a claude;"
 same "a turn done (an API error too), a prompt a new turn, a session end clear" "$(jq -r '.hooks.Stop[1].hooks[0].command, .hooks.StopFailure[0].hooks[0].command, .hooks.UserPromptSubmit[0].hooks[0].command, .hooks.SessionEnd[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "done -i -a claude;done -i -a claude;turn -a claude;clear -a claude;"
 same "the tokens are counted where a new answer was written" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i "))) | .key] | sort | join(" ")' "$settings")" "Elicitation Notification PermissionRequest PreToolUse SessionStart Stop StopFailure"
+same "a session start: start, the tokens counted" "$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$settings" | sed 's|.*attention ||')" "start -i -a claude"
 same "subagents counted" "$(jq -r '.hooks.SubagentStart[0].hooks[0].command, .hooks.SubagentStop[0].hooks[0].command' "$settings" | sed 's|.*attention ||' | tr '\n' ';')" "sub start -a claude;sub stop -a claude;"
 # Codex: the same events in ~/.codex/hooks.json, Interrupt instead of Notification; a missing file is created.
 codex_hooks="$work/codex/hooks.json"
@@ -652,6 +693,7 @@ mkdir -p "$work/codex"
 "$here/agent-hooks" --check codex "$codex_hooks" || { echo "codex hooks missing after writing" >&2; exit 1; }
 same "codex events" "$(jq -r '.hooks | keys | join(" ")' "$codex_hooks")" "Interrupt PermissionRequest PostToolUse PreToolUse SessionEnd SessionStart Stop UserPromptSubmit"
 same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait -i -a codex done -a codex "
+same "codex: a session start" "$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||')" "start -i -a codex"
 same "codex: the tokens are counted where a new answer was written" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i "))) | .key] | sort | join(" ")' "$codex_hooks")" "PermissionRequest PreToolUse SessionStart Stop"
 if "$here/agent-hooks" --check cursor "$codex_hooks" 2>/dev/null; then echo "an unknown agent must be refused" >&2; exit 1; fi
 echo "ATTENTION_OK"

@@ -9,10 +9,11 @@
 #            (elicitation_dialog, elicitation_url_dialog, agent_needs_input)
 #            → ask (wait, пока в панели не ответили); UserPromptSubmit →
 #            turn (busy, счётчик субагентов с нуля); PreToolUse,
-#            PostToolUse, PostToolUseFailure, ElicitationResult,
-#            SessionStart → busy; SubagentStart / SubagentStop → sub
-#            start / stop (счётчик работающих субагентов); Stop и StopFailure (ход оборвала ошибка
-#            API) → done; SessionEnd → clear. Прерывание (Esc) своего
+#            PostToolUse, PostToolUseFailure, ElicitationResult → busy;
+#            SessionStart → start (без метки: агент ждёт ввода);
+#            SubagentStart / SubagentStop → sub start / stop (счётчик
+#            работающих субагентов); Stop и StopFailure (ход оборвала
+#            ошибка API) → done; SessionEnd → clear. Прерывание (Esc) своего
 #            события не даёт: ни Stop, ни Notification. permission_prompt
 #            не нужен: это таймер через ~6 с после того же
 #            PermissionRequest. Настройки перечитываются на лету.
@@ -55,7 +56,7 @@ hooks_json() {
     # where a new answer of the agent has just been written.
     def counted($state): hook($state + " -i");
     {
-      SessionStart:      [ counted("busy") ],
+      SessionStart:      [ counted("start") ],
       UserPromptSubmit:  [ hook("turn") ],
       PreToolUse:        [ counted("busy") ],
       PostToolUse:       [ hook("busy") ],
