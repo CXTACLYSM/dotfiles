@@ -4,7 +4,8 @@
 # она), по ним ходят штатные prefix h/j/k/l, prefix z разворачивает одну;
 # `view back` возвращает каждое окно в свою сессию на прежний индекс с
 # именем, раскладкой и метками (@attention, @cmd и сведения об агенте:
-# @agent, @agent_tokens, @attention_since, @attention_what, @agent_subs) и
+# @agent, @agent_tokens, @attention_since, @attention_what, @agent_subs,
+# @agent_model, @agent_effort, @agent_tool, @agent_last, @agent_title) и
 # закрывает вид.
 #
 #   view toggle            prefix S: собрать вид (окно выбора) или, если вид
@@ -150,14 +151,16 @@ make_view() {
 
   local -a records panes f
   local line sess index name layout attention cmd active agent tokens since what subs pane stub
+  local model effort tool last title
   records=("C$tab$origin")
   for id in $windows; do
-    line=$(tmux display-message -p -t "$id" $'#{session_name}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{@attention}\t#{@cmd}\t#{window_active}\t#{@agent}\t#{@agent_tokens}\t#{@attention_since}\t#{@attention_what}\t#{@agent_subs}') || fail "окно $id пропало"
+    line=$(tmux display-message -p -t "$id" $'#{session_name}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{@attention}\t#{@cmd}\t#{window_active}\t#{@agent}\t#{@agent_tokens}\t#{@attention_since}\t#{@attention_what}\t#{@agent_subs}\t#{@agent_model}\t#{@agent_effort}\t#{@agent_tool}\t#{@agent_last}\t#{@agent_title}') || fail "окно $id пропало"
     # Поля делятся явно: read с IFS склеивает соседние табуляции пустых полей.
     f=("${(@ps:\t:)line}")
     sess=$f[1] index=$f[2] name=$f[3] layout=$f[4] attention=$f[5] cmd=$f[6] active=$f[7] agent=$f[8] tokens=$f[9] since=$f[10] what=$f[11] subs=$f[12]
+    model=$f[13] effort=$f[14] tool=$f[15] last=$f[16] title=$f[17]
     # Сведения об агенте — в конце: запись прежнего вида без них читается так же.
-    records+="W$tab$id$tab$sess$tab$index$tab$name$tab$layout$tab$attention$tab$cmd$tab$active$tab$agent$tab$tokens$tab$since$tab$what$tab$subs"
+    records+="W$tab$id$tab$sess$tab$index$tab$name$tab$layout$tab$attention$tab$cmd$tab$active$tab$agent$tab$tokens$tab$since$tab$what$tab$subs$tab$model$tab$effort$tab$tool$tab$last$tab$title"
     # Последнее окно сессии: заглушка, чтобы сессия пережила переезд.
     if [[ $(tmux list-windows -t "=$sess" -F x | wc -l | tr -d ' ') == 1 ]]; then
       stub=$(tmux new-window -d -P -F '#{window_id}' -t "=$sess:" -n '·') || fail "не создать заглушку в $sess"
@@ -204,6 +207,7 @@ back() {
   fi
   local origin=$(awk -F'\t' '$1 == "C" { print $2; exit }' $state)
   local line key sess index name layout attention cmd active agent tokens since what subs new first pane
+  local model effort tool last title
   local -a panes alive f
   # Окна возвращаются по возрастанию прежнего индекса: с renumber-windows
   # соседи сдвинулись вниз, когда окно уехало, и каждое встаёт перед тем,
@@ -213,6 +217,7 @@ back() {
     f=("${(@ps:\t:)line}")
     key=$f[2] sess=$f[3] index=$f[4] name=$f[5] layout=$f[6] attention=$f[7] cmd=$f[8] active=$f[9] agent=${f[10]-} tokens=${f[11]-}
     since=${f[12]-} what=${f[13]-} subs=${f[14]-}
+    model=${f[15]-} effort=${f[16]-} tool=${f[17]-} last=${f[18]-} title=${f[19]-}
     panes=(${(f)"$(awk -F'\t' -v k="$key" '$1 == "P" && $2 == k { print $3 }' $state)"})
     alive=()
     for pane in $panes; do
@@ -241,6 +246,11 @@ back() {
     [[ -n $since ]] && tmux set-option -w -t "$new" @attention_since "$since"
     [[ -n $what ]] && tmux set-option -w -t "$new" @attention_what "$what"
     [[ -n $subs ]] && tmux set-option -w -t "$new" @agent_subs "$subs"
+    [[ -n $model ]] && tmux set-option -w -t "$new" @agent_model "$model"
+    [[ -n $effort ]] && tmux set-option -w -t "$new" @agent_effort "$effort"
+    [[ -n $tool ]] && tmux set-option -w -t "$new" @agent_tool "$tool"
+    [[ -n $last ]] && tmux set-option -w -t "$new" @agent_last "$last"
+    [[ -n $title ]] && tmux set-option -w -t "$new" @agent_title "$title"
     (( active )) && tmux select-window -t "$new"
     for pane in $alive; do
       tmux set-option -pu -t "$pane" @view_origin 2>/dev/null

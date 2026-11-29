@@ -28,7 +28,9 @@ list() {
   local -A open
   local -aU dirs
   current=$(tmux display -p '#S')
-  for line in ${(f)"$(tmux list-sessions -F '#{session_last_attached} #{session_name}' 2>/dev/null | sort -rn)"}; do
+  # Последние посещённые — выше; время входа своё у tmux или унесённое
+  # переездом сессии в своём порядке (tmux/order), что позже.
+  for line in ${(f)"$(tmux list-sessions -F '#{?#{e|>:#{@last_attached},#{session_last_attached}},#{@last_attached},#{session_last_attached}} #{session_name}' 2>/dev/null | sort -rn)"}; do
     name=${line#* }
     open[$name]=1
     [[ $name == $current ]] && continue

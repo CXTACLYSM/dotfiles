@@ -1,0 +1,185 @@
+#!/bin/zsh
+# Свой порядок сессий в дереве prefix s. Своего порядка сессий у tmux нет:
+# дерево сортирует их по index — id создания (клавиша O — по имени или
+# активности). Поэтому сессия «переезжает»: копия в той же группе
+# (new-session -t) делит с ней окна — процессы, индексы окон и метки те
+# же, — берёт её опции, окружение, текущее и прошлое окно, клиентов и имя,
+# а старая закрывается; у копии новый id, она последняя. Шаг вверх или
+# вниз — переезд тех сессий, что должны оказаться позади.
+#
+#   order up|down ЦЕЛЬ КЛИЕНТ   из дерева (S-↑/S-↓, K/J в tmux.conf): ЦЕЛЬ —
+#                               выбранная строка (%% дерева), КЛИЕНТ — чьё
+#                               дерево. Сессия меняется местами с соседней,
+#                               дерево открывается заново, курсор — на ней;
+#                               на строке окна окна меняются местами, как
+#                               в tmux 3.8
+#   order apply                 выстроить открытые сессии по сохранённому
+#                               порядку (dev -r после восстановления)
+#
+# Порядок — ~/.local/state/dev/order, по имени на строку: закрытые сессии
+# остаются там на своих местах, новые встают в конец. Пока сессии
+# переезжают, стоит @order_busy: хуки tmux.conf не считают их окна
+# увиденными (✓ и ✗ не гаснут) и не проверяют проект заново (dev -c).
+# Время последнего входа (по нему сортирует prefix f, на него смотрит
+# dev -r) переезжает в опции @last_attached. У переехавшей сессии новый
+# id ($N), в tmux ls она — группа из одной сессии. Сбои — в
+# ~/.local/state/dev/order.log и в строке состояния.
+
+emulate -L zsh
+path=(/opt/homebrew/bin /usr/local/bin $path)   # run-shell — в окружении сервера tmux
+typeset -U path
+zmodload zsh/system
+
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/dev
+order_file=$state_dir/order
+log=$state_dir/order.log
+# Время последнего входа: своё у tmux или унесённое переездом — что позже.
+seen_format='#{?#{e|>:#{@last_attached},#{session_last_attached}},#{@last_attached},#{session_last_attached}}'
+
+# Основная часть — одним блоком: zsh читает его целиком до запуска, и
+# перезапись файла (git checkout) не подсунет ему чужие строки.
+{
+
+fail() {
+  print -r -- "$(date '+%F %T') $*" >> $log
+  tmux display-message -d 5000 "order: $*" 2>/dev/null
+}
+
+# Открытые сессии в порядке дерева.
+sessions() { tmux list-sessions -O index -F '#{session_name}' 2>/dev/null }
+
+# Сессия $1 переезжает в конец порядка; имя, окна, опции — как были.
+rehome() {
+  local name=$1 new=_order_new_$$ old=_order_old_$$ dir cur last seen opt line c
+  local -a cmd vars
+  dir=$(tmux display -p -t "=$name:" '#{session_path}') || return 1
+  cur=$(tmux display -p -t "=$name:" '#{window_index}')
+  last=$(tmux list-windows -t "=$name" -F '#{?window_last_flag,#{window_index},}' | grep -m1 .)
+  seen=$(tmux display -p -t "=$name:" $seen_format)
+  tmux new-session -d -t "=$name" -s $new -c $dir || return 1
+  # Опции самой сессии (у dev — @dev_root и другие), время входа,
+  # окружение, прошлое и текущее окно (prefix l) — одной командой.
+  for opt in ${(f)"$(tmux show-options -t "=$name:" | cut -d' ' -f1)"}; do
+    cmd+=(set-option -t "=$new:" $opt "$(tmux show-options -qv -t "=$name:" $opt)" \;)
+  done
+  [[ -n $seen ]] && cmd+=(set-option -t "=$new:" @last_attached $seen \;)
+  for line in ${(f)"$(tmux show-environment -t "=$name")"}; do
+    vars+=${${line#-}%%=*}
+    if [[ $line == -* ]]; then cmd+=(set-environment -r -t "=$new" ${line#-} \;)
+    else cmd+=(set-environment -t "=$new" ${line%%=*} "${line#*=}" \;); fi
+  done
+  for line in ${(f)"$(tmux show-environment -t "=$new")"}; do
+    (( ${vars[(Ie)${${line#-}%%=*}]} )) || cmd+=(set-environment -u -t "=$new" ${${line#-}%%=*} \;)
+  done
+  [[ -n $last && $last != $cur ]] && cmd+=(select-window -t "=$new:$last" \;)
+  cmd+=(select-window -t "=$new:$cur")
+  # Сбой до смены имён — копия уходит, окна остаются у старой сессии.
+  if ! tmux "${cmd[@]}" || ! tmux rename-session -t "=$name" $old; then
+    tmux kill-session -t "=$new"
+    return 1
+  fi
+  if ! tmux rename-session -t "=$new" $name; then
+    tmux rename-session -t "=$old" $name
+    tmux kill-session -t "=$new"
+    return 1
+  fi
+  for c in ${(f)"$(tmux list-clients -t "=$old" -F '#{client_name}')"}; do
+    tmux switch-client -c $c -t "=$name"
+  done
+  tmux kill-session -t "=$old"
+}
+
+# Открытые сессии встают в порядок $@: пока он совпадает с порядком id,
+# сессии остаются на месте, остальные переезжают в конец одна за другой.
+line_up() {
+  local -a have=(${(f)"$(sessions)"})
+  local n k last=0 keep=0
+  for n in "$@"; do
+    k=${have[(ie)$n]}
+    (( k <= $#have && k > last )) || break
+    last=$k
+    (( keep++ ))
+  done
+  for n in "${@[keep+1,-1]}"; do
+    rehome $n || { fail "не переставить сессию $n"; return 1 }
+  done
+}
+
+# Порядок в файл: открытые сессии — как теперь, закрытые остаются за
+# теми, за кем стояли. Сессия вида (tmux/view) временная — её нет.
+save() {
+  local -a out=(${@:#view}) saved
+  local n p= i
+  [[ -r $order_file ]] && saved=(${(f)"$(<$order_file)"})
+  for n in $saved; do
+    if (( ! ${out[(Ie)$n]} )); then
+      if [[ -z $p ]]; then
+        out=($n $out)
+      else
+        i=${out[(Ie)$p]}
+        out=(${out[1,i]} $n ${out[i+1,-1]})
+      fi
+    fi
+    p=$n
+  done
+  print -rl -- $out > $order_file.$$ && mv -f $order_file.$$ $order_file
+}
+
+# Одна перестановка за раз (два клиента сразу, dev -r), хуки tmux.conf
+# на это время молчат.
+begin() {
+  : >> $state_dir/order.lock
+  zsystem flock -t 5 $state_dir/order.lock || exit 0
+  tmux set -g @order_busy 1
+}
+
+mkdir -p $state_dir
+case ${1:-} in
+  up|down)
+    exec >/dev/null 2>>$log
+    dir=$1 target=${2:-} client=${3:-}
+    # Дерево — текущая панель клиента: команда, набранная в его строке :,
+    # исполняется для выбранной строки, а не для дерева.
+    pane=$(tmux list-clients -f "#{==:#{client_name},$client}" -F '#{pane_id}' 2>/dev/null)
+    [[ -n $pane && $(tmux display -p -t $pane '#{pane_mode}') == tree-mode ]] || exit 0
+    if [[ $target != '='*':' ]]; then
+      # Строка окна или панели: окна меняются местами, как в tmux 3.8.
+      if [[ $dir == up ]]; then tmux send-keys -t $pane S-Up; else tmux send-keys -t $pane S-Down; fi
+      exit 0
+    fi
+    name=${${target#=}%:}
+    want=(${(f)"$(sessions)"})
+    i=${want[(ie)$name]}
+    if [[ $dir == up ]]; then j=$(( i - 1 )); else j=$(( i + 1 )); fi
+    (( i <= $#want && j >= 1 && j <= $#want )) || exit 0
+    want[i]=$want[j]
+    want[j]=$name
+    begin
+    trap 'tmux set -gu @order_busy' EXIT
+    line_up $want || exit 0
+    save $want
+    # Дерево заново, как его открывает prefix s (флаги — как у bind s в
+    # tmux.conf), одной командой — без мигания: сессии свёрнуты, курсор на
+    # переставленной.
+    k=${want[(ie)$name]}
+    cmd=(send-keys -t $pane q \; choose-tree -t $pane -Zs -K '' -F '#{E:@tree_format}' \; send-keys -t $pane g)
+    (( k > 1 )) && cmd+=(\; send-keys -t $pane -N $(( k - 1 )) j)
+    tmux "${cmd[@]}"
+    ;;
+  apply)
+    exec >/dev/null 2>>$log
+    [[ -r $order_file ]] || exit 0
+    saved=(${(f)"$(<$order_file)"})
+    have=(${(f)"$(sessions)"})
+    want=(${saved:*have} ${have:|saved})
+    [[ ${(pj:\n:)want} == ${(pj:\n:)have} ]] && exit 0
+    begin
+    trap 'tmux set -gu @order_busy' EXIT
+    line_up $want
+    ;;
+  *)
+    print -u2 -r -- "order: up|down ЦЕЛЬ КЛИЕНТ или apply (см. начало ${0:t})"
+    exit 2 ;;
+esac
+exit
+}

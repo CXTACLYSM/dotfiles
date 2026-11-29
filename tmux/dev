@@ -24,7 +24,8 @@
 #   dev -r [СЕССИЯ…]       после перезагрузки: поднять сессии снимка, которых
 #                          нет — dev-сессии через их раскладку плюс окна,
 #                          добавленные руками; prefix f показывает их как ○
-#                          (до следующего запуска сервера tmux)
+#                          (до следующего запуска сервера tmux); сессии
+#                          встают в свой порядок дерева prefix s (tmux/order)
 #
 # Раскладка — ~/.config/dev/<проект>.zsh ($DEV_LAYOUTS), обычный zsh:
 #   win ИМЯ [-x] [-c КАТАЛОГ] [КОМАНДА]   новое окно
@@ -336,7 +337,9 @@ fields() { f=("${(@ps:\t:)1}") }
 # же сервере закрытая сессия из снимка исчезает, kept переносятся дальше.
 snapshot() {
   local -a sessions f
-  sessions=(${(f)"$(tmux list-sessions -F $'#{session_name}\t#{@dev_root}\t#{@dev_project}\t#{@dev_worktree}\t#{@dev_subs}\t#{session_last_attached}' 2>/dev/null)"})
+  # В порядке дерева prefix s (свой порядок — tmux/order); время входа —
+  # своё у tmux или унесённое переездом сессии (@last_attached), что позже.
+  sessions=(${(f)"$(tmux list-sessions -O index -F $'#{session_name}\t#{@dev_root}\t#{@dev_project}\t#{@dev_worktree}\t#{@dev_subs}\t#{?#{e|>:#{@last_attached},#{session_last_attached}},#{@last_attached},#{session_last_attached}}' 2>/dev/null)"})
   (( $#sessions )) || return 1
   local start=$(tmux display-message -p '#{pid}:#{start_time}' 2>/dev/null)
   local tmp=$snapshot_file.$$ line name active old_start carry=0 new_server=0
@@ -462,6 +465,8 @@ restore() {
     restored+=$created
     if (( ${last_of[$name]:-0} > best_time )); then best=$created best_time=${last_of[$name]:-0}; fi
   done
+  # Свой порядок сессий (prefix s: S-↑/S-↓) — и восстановленным.
+  (( $#restored )) && ${self:h}/order apply
 
   (( quiet )) || {
     (( $#restored )) && print -r -- "восстановлено: ${(j: :)restored}"
