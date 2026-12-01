@@ -52,9 +52,15 @@
 #                                       просит посчитать заново
 #   attention line                      строка состояния Claude Code (statusLine
 #                                       в ~/.claude/settings.json): на stdin —
-#                                       её JSON; модель, усилие и лимиты
-#                                       тарифа → опции tmux; сама строка
-#                                       пустая, вид Claude не меняется
+#                                       её JSON; модель, усилие, лимиты
+#                                       тарифа и размер окна контекста
+#                                       (@agent_window) → опции tmux; сама
+#                                       строка пустая, вид Claude не меняется
+#   attention next -t ОКНО КЛИЕНТ       prefix a: КЛИЕНТ — к агенту, который
+#                                       ждёт дольше всех: сначала ? (по
+#                                       времени ожидания), потом ✗; из ОКНА,
+#                                       которое уже в этом списке, — к
+#                                       следующему, по кругу
 #
 # -a АГЕНТ у wait|ask|done|busy|turn|fail|start|line: какой агент в окне
 # (claude, codex) → опция @agent; дерево prefix s рисует его значок. -i: на
@@ -98,7 +104,7 @@ while (( $# )); do
     -t) target=$2; shift 2 ;;
     -i) input=1; shift ;;
     -a) agent=$2; shift 2 ;;
-    *) if [[ $command == (watch|tokens|sub) && -z $arg ]]; then arg=$1; shift
+    *) if [[ $command == (watch|tokens|sub|next) && -z $arg ]]; then arg=$1; shift
        else print -u2 -r -- "attention: лишний аргумент $1"; exit 2; fi ;;
   esac
 done
@@ -120,7 +126,7 @@ jq_short='def short: tostring | sub("\\[.*\\]$"; "")
 # Опции окна агента, которые пишут хуки, и глобальные: лимиты тарифов и
 # ключ их строки (limits ниже).
 win_keys=(@agent @agent_model @agent_effort @agent_tool @agent_last @agent_title @agent_tokens
-  @agent_subs @attention @attention_since @attention_what @attention_ask)
+  @agent_window @agent_fill @agent_subs @attention @attention_since @attention_what @attention_ask)
 limit_keys=(@limit_claude_5h @limit_claude_5h_reset @limit_claude_7d @limit_claude_7d_reset
   @limit_codex_5h @limit_codex_5h_reset @limit_codex_7d @limit_codex_7d_reset @agent_limits_key)
 
@@ -412,6 +418,7 @@ case $command in
               elif $l.type == "ai-title" then .title = ($l.aiTitle // .title)
               elif $l.type == "event_msg" and $l.payload.type == "token_count" then
                 .tokens = ($l.payload.info.last_token_usage.input_tokens // .tokens)
+                | .window = ($l.payload.info.model_context_window // .window)
                 | ($l.payload.rate_limits // null) as $r
                 | if $r != null and (($r.limit_id // "codex") | ascii_downcase) == "codex"
                   then reduce windows($r) as $x (.; .[$x.slot] = $x.v) else . end
@@ -420,10 +427,10 @@ case $command in
               else . end)
             | (.tokens // "" | tostring), (.model // "" | if . == "" then "" else short end),
               (.effort // "" | tostring), (.title // "" | clip),
-              ((.l5 // ["", ""])[]), ((.l7 // ["", ""])[])' 2>/dev/null)}")
+              ((.l5 // ["", ""])[]), ((.l7 // ["", ""])[]), (.window // "" | tostring)' 2>/dev/null)}")
       n=${v[1]-}
       [[ $n == <-> ]] || return 0
-      read_opts @agent @agent_tokens @agent_model @agent_effort @agent_title $limit_keys
+      read_opts @agent @agent_tokens @agent_model @agent_effort @agent_title @agent_window @agent_fill $limit_keys
       # Агент закрыт (clear снял @agent), пока шёл повторный счёт: окну
       # больше нечего показывать.
       [[ -n $had_agent && -z ${cur[@agent]} ]] && return 0
@@ -432,6 +439,13 @@ case $command in
       else tenths=$(( (n + 50000) / 100000 )); label=$(( tenths / 10 )).$(( tenths % 10 ))M
       fi
       want[@agent_tokens]=$label
+      # Заполнение контекста, % — от размера окна модели: у Codex он в
+      # журнале, у Claude — в строке состояния (line → @agent_window). Число
+      # и цвет в дереве — от одних токенов.
+      window=${v[9]-}
+      if [[ $window == <-> ]]; then want[@agent_window]=$window
+      else window=${cur[@agent_window]-}; fi
+      if [[ $window == <-> ]] && (( window > 0 )); then want[@agent_fill]=$(( n * 100 / window )); fi
       [[ -n ${v[2]-} ]] && want[@agent_model]=$v[2]
       [[ -n ${v[3]-} ]] && want[@agent_effort]=$v[3]
       [[ -n ${v[4]-} ]] && want[@agent_title]=$(hashes $v[4])
@@ -494,12 +508,14 @@ case $command in
           else null end;
         def window($w): if $w == null or $w.used_percentage == null then ["", ""] else [($w.used_percentage | round), ($w.resets_at // null | epoch // "")] end;
         (.model.id // "" | if . == "" then "" else short end), (.effort.level // "" | tostring),
-        (window(.rate_limits.five_hour)[]), (window(.rate_limits.seven_day)[])' 2>/dev/null)}")
+        (window(.rate_limits.five_hour)[]), (window(.rate_limits.seven_day)[]),
+        (.context_window.context_window_size // "" | tostring)' 2>/dev/null)}")
     read_opts window_id $win_keys $limit_keys
     [[ -n ${cur[window_id]} ]] || exit 0
     want[@agent]=claude
     [[ -n ${v[1]-} ]] && want[@agent_model]=$v[1]
     [[ -n ${v[2]-} ]] && want[@agent_effort]=$v[2]
+    [[ ${v[7]-} == <-> ]] && want[@agent_window]=$v[7]
     if [[ ${v[3]-} == <-> ]]; then gwant[@limit_claude_5h]=$v[3] gwant[@limit_claude_5h_reset]=${v[4]-}; fi
     if [[ ${v[5]-} == <-> ]]; then gwant[@limit_claude_7d]=$v[5] gwant[@limit_claude_7d_reset]=${v[6]-}; fi
     limits
@@ -539,6 +555,29 @@ case $command in
     read_opts $limit_keys
     limits
     write
+    ;;
+  next)
+    [[ -n $target && -n $arg ]] || exit 0
+    # Ждущие — по времени ожидания, затем оборванные: «0 время окно
+    # сессия». Окно, связанное с несколькими сессиями, — один раз. Только
+    # чтение и switch-client: опций не пишет.
+    typeset -a rows order
+    typeset -A taken
+    rows=(${(f)"$(tmux list-windows -a -F '#{?#{==:#{@attention},wait},0,#{?#{==:#{@attention},fail},1,-}} #{?@attention_since,#{@attention_since},0} #{window_id} #{session_id}' 2>/dev/null |
+      grep -E '^[01] ' | sort -k1,1n -k2,2n)"})
+    for row in $rows; do
+      f=(${(s: :)row})
+      (( ${+taken[$f[3]]} )) && continue
+      taken[$f[3]]=1
+      order+=("$f[4]:$f[3]")
+    done
+    if (( ! $#order )); then
+      tmux display-message -c "$arg" -d 1500 'агенты: никто не ждёт' 2>/dev/null || true
+      exit 0
+    fi
+    # Из окна, которое уже в списке, — к следующему; иначе — к первому.
+    i=${order[(I)*:$target]}
+    tmux switch-client -c "$arg" -t "${order[i % $#order + 1]}" 2>/dev/null || true
     ;;
   list)
     tmux list-windows -a -F $'#{session_name}\t#{window_name}\t#{@attention}' 2>/dev/null | awk -F'\t' '$3 != ""'

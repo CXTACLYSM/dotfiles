@@ -131,6 +131,11 @@ has "prefix s: the tree without keys of lines" "$(tmux -L "$socket" list-keys -T
 # Nothing runs before the tree opens: the width of the column of names is
 # counted by the hooks of sessions.
 [[ "$(tmux -L "$socket" list-keys -T prefix s)" != *run-shell* ]] || { echo "prefix s runs a process before the tree: $(tmux -L "$socket" list-keys -T prefix s)" >&2; exit 1; }
+# prefix A: the same tree, only the windows of agents, every session open;
+# prefix a: to the agent that waits longest.
+has "prefix A: the tree with the sessions open" "$(tmux -L "$socket" list-keys -T prefix A)" 'choose-tree -NZw'
+has "prefix A: the filter of agents" "$(tmux -L "$socket" list-keys -T prefix A)" '-f "#{E:@tree_agent}"'
+has "prefix a: to the agent that waits longest" "$(tmux -L "$socket" list-keys -T prefix a)" 'attention next -t #{window_id}'
 for event in session-created session-renamed session-closed; do
   has "the width of names in the tree: the hook $event" "$(tmux -L "$socket" show-hooks -g "$event")" "order width"
 done
@@ -722,7 +727,7 @@ jq -n --arg t "$transcript" '{hook_event_name: "SessionStart", source: "resume",
   TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" start -i -a claude
 for _ in 1 2 3 4 5 6 7 8 9 10; do [[ "$(tmux -L "$socket" show -wv -t shop:tests @agent_tokens 2>/dev/null)" == 98k ]] && break; sleep 0.2; done
 same "a session started: no mark, the icon and the tokens at once" "$(tmux -L "$socket" display -p -t shop:tests '#{@attention}|#{@agent}|#{@agent_tokens}')" "|claude|98k"
-has "the tree: the window line has the tokens" "$tree" '#[fg=#6c7086]#{?@agent_tokens,#{@agent_tokens},}'
+has "the tree: the window line has the tokens, grey until the context fills" "$tree" '#{?#{e|>=:#{?@agent_fill,#{@agent_fill},0},80},#f9e2af,#6c7086}}]#{?@agent_tokens,#{@agent_tokens},}'
 # The ✓ seen (entering the window) leaves the agent in the session line,
 # quiet: its icon, name and tokens, until the agent is closed.
 tmux -L verify-outer send-keys q
@@ -1026,6 +1031,9 @@ same "a limit ended the turn: ✗ and when it resets" "$(show_w shop:tests '#{@a
 has "the status bar: ✗ at the window whose turn failed" "$(show_w shop:editor '#{W:#{E:window-status-format}}')" 'tests#[fg=#f38ba8] ✗'
 hook shop:server '{"error":"overloaded"}' fail -i -a claude
 same "an overloaded API" "$(show_w shop:server '#{@attention_what}')" "перегрузка API"
+# A failed turn waits silently: a red counter next to "? N", a format too.
+same "the counter of failed turns" "$(tmux -L "$socket" display -p -t shop:editor '#{E:@status_failed}')" "#[fg=#1e1e2e,bg=#f38ba8,bold] ✗ 2 #[default] "
+has "status-right shows the failed turns" "$(tmux -L "$socket" show -gv status-right)" '#{E:@status_failed}'
 # Esc in Claude Code gives no hook, but its status file says idle: ⋯ goes
 # when that came after the turn began. The pane counts: the session and
 # the window written at the start of Claude go stale when the pane moves.
@@ -1053,6 +1061,15 @@ TMUX="$asock,0,0" "$attention" status >/dev/null
 # Shell commands of windows without an agent: the marks of the status bar
 # (● runs, ✓ ended, ✗ failed) in the tree too; a window of an agent shows
 # the agent, not the command it runs in.
+# The fill of the context window colours the tokens: from 80 % yellow,
+# from 90 % red. Claude sends the size of its window in its status line,
+# Codex writes it in its journal; the fill is of the tokens shown.
+hook mono:editor '{"model":{"id":"claude-sonnet-5-5"},"context_window":{"context_window_size":200000}}' line -a claude
+printf '{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":5,"cache_read_input_tokens":171000}}}\n' > "$work/fill.jsonl"
+TMUX="$asock,0,0" "$attention" tokens -t mono:editor "$work/fill.jsonl"
+same "Claude: 171k of a window of 200k (its status line)" "$(show_w mono:editor '#{@agent_tokens} #{@agent_window} #{@agent_fill}')" "171k 200000 85"
+# The title of an agent with a mark closes its window line.
+tmux -L "$socket" set-option -w -t shop:tests @agent_title 'Checkout flow'
 tmux -L "$socket" new-window -d -t shop -n build -c "$work"
 tmux -L "$socket" set-option -w -t shop:build @cmd fail
 tmux -L "$socket" set-option -w -t shop:server @cmd run
@@ -1076,6 +1093,7 @@ tmux -L verify-outer send-keys v v
 sleep 0.4
 has "the session line: ✗, the family of the model and the tokens" "$line" "tests opus 41k"
 has "the session line: Codex with its family and tokens" "$line" "editor gpt-5.3 12k"
+has "the session line: attached right after the count" "$(tmux -L verify-outer capture-pane -p | grep -m1 'mono:')" "windows · attached"
 has "the bottom line in the tree: the limits of both agents" "$(tmux -L verify-outer capture-pane -p | tail -n 1)" "5ч 82% до $(date -r "$reset5" +%H:%M)"
 has "the bottom line in the tree: Codex" "$(tmux -L verify-outer capture-pane -p | tail -n 1)" "5ч 92%"
 tmux -L verify-outer send-keys g
@@ -1087,6 +1105,10 @@ has "the window line: the model and the effort" "$(printf '%s\n' "$screen" | gre
 has "the window line: the turn ended by the limit" "$(printf '%s\n' "$screen" | grep ': tests')" "✗ лимит до $(date -r "$reset5" +%H:%M)"
 has "the window line: the mark of the command in the place of the icon" "$(printf '%s\n' "$screen" | grep ': build')" "build             ✗"
 has "the window line: since when, the model" "$(printf '%s\n' "$screen" | grep ': tests')" "с $(show_w shop:tests '#{t/p:@attention_since}')  opus 5.5 max"
+has "the window line: the title of the agent at its end" "$(printf '%s\n' "$screen" | grep ': tests')" "41k  Checkout flow"
+# The cursor is on shop now: the line of mono is in its own colours (the
+# selected one is in mode-style).
+has "the session line: the tokens of a nearly full context yellow" "$(tmux -L verify-outer capture-pane -p -e | grep -m1 'mono')" $'\e[38;2;249;226;175m171k'
 tmux -L verify-outer send-keys q
 sleep 0.4
 bottom="$(tmux -L verify-outer capture-pane -p | tail -n 1)"
@@ -1097,6 +1119,47 @@ TMUX="$asock,0,0" "$attention" seen -t shop:tests
 same "entering: the ✗ seen" "$(show_w shop:tests '#{@attention}')" ""
 TMUX="$asock,0,0" "$attention" clear -t shop:editor
 same "clear: the model, the effort, the tool, the answer, the title go too" "$(show_w shop:editor '#{@agent_model}#{@agent_effort}#{@agent_tool}#{@agent_last}#{@agent_title}')" ""
+printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":250000},"model_context_window":272000}}}\n' > "$work/codex-fill.jsonl"
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/codex-fill.jsonl"
+same "Codex: 250k of a window of 272k (its journal)" "$(show_w shop:editor '#{@agent_tokens} #{@agent_window} #{@agent_fill}')" "250k 272000 91"
+TMUX="$asock,0,0" "$attention" clear -t shop:editor
+same "clear: the window and the fill go too" "$(show_w shop:editor '#{@agent_window}#{@agent_fill}')" ""
+# prefix A: the same tree, only the windows of agents, every session open.
+tmux -L verify-outer send-keys C-b A
+for _ in $(seq 1 10); do [[ "$(tmux -L "$socket" list-clients -F '#{pane_mode}')" == tree-mode ]] && break; sleep 0.2; done
+sleep 0.3
+screen="$(tmux -L verify-outer capture-pane -p)"
+has "prefix A: the lines of the windows of agents, not expanded by hand" "$screen" ": server"
+[[ "$screen" != *": build"* ]] || { printf 'prefix A shows a window without an agent:\n%s\n' "$screen" >&2; exit 1; }
+tmux -L verify-outer send-keys q
+sleep 0.3
+# prefix a: to the agent that waits longest (? by the time it waits), then
+# ✗; again — the next one, round (a ✗ is seen on entering). From the tree
+# too, which closes; with no one waiting a message, and the client stays.
+client_window() { tmux -L "$socket" list-clients -F '#{window_id}'; }
+window_of() { tmux -L "$socket" display -p -t "$1" '#{window_id}'; }
+press_prefix_a() { tmux -L verify-outer send-keys C-b a; sleep 0.6; }
+now=$(date +%s)
+tmux -L "$socket" set-option -w -t shop:tests @attention wait \; set-option -w -t shop:tests @attention_since $((now - 300))
+tmux -L "$socket" set-option -w -t shop:server @attention wait \; set-option -w -t shop:server @attention_since $((now - 60))
+tmux -L "$socket" set-option -w -t shop:build @attention fail \; set-option -w -t shop:build @attention_since $((now - 30))
+press_prefix_a
+same "prefix a: the longest wait first" "$(client_window)" "$(window_of shop:tests)"
+press_prefix_a
+same "prefix a again: the next wait" "$(client_window)" "$(window_of shop:server)"
+press_prefix_a
+same "prefix a again: a failed turn after the waits" "$(client_window)" "$(window_of shop:build)"
+for _ in $(seq 1 10); do [[ -z "$(show_w shop:build '#{@attention}')" ]] && break; sleep 0.2; done
+same "the failed turn seen on entering" "$(show_w shop:build '#{@attention}')" ""
+press_prefix_a
+same "prefix a again: round to the first" "$(client_window)" "$(window_of shop:tests)"
+tree_open
+press_prefix_a
+same "prefix a from the tree: the tree closes, the next wait" "$(tmux -L "$socket" list-clients -F '#{pane_mode}|#{window_id}')" "|$(window_of shop:server)"
+tmux -L "$socket" set-option -wu -t shop:tests @attention \; set-option -wu -t shop:server @attention
+press_prefix_a
+same "prefix a, no one waits: the client stays" "$(client_window)" "$(window_of shop:server)"
+has "prefix a, no one waits: it says so" "$(tmux -L verify-outer capture-pane -p | tail -n 1)" "никто не ждёт"
 tmux -L verify-outer kill-server
 # Every write of an option makes tmux redraw all its clients and build the
 # open tree again, and hooks come in tens a turn: an event writes only what
@@ -1155,7 +1218,7 @@ TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" wait -a codex
 tmux -L "$socket" set-option -w -t shop:tests @agent_tokens 61k
 tmux -L "$socket" set-option -w -t shop:tests @attention_what 'Bash: make test'
 tmux -L "$socket" set-option -w -t shop:tests @agent_subs 2
-for o in "@agent_model gpt-5.3 codex" "@agent_effort high" "@agent_tool Edit: main.go" "@agent_last Done, PR ##7" "@agent_title A title"; do
+for o in "@agent_model gpt-5.3 codex" "@agent_effort high" "@agent_tool Edit: main.go" "@agent_last Done, PR ##7" "@agent_title A title" "@agent_window 272000" "@agent_fill 44"; do
   tmux -L "$socket" set-option -w -t shop:tests "${o%% *}" "${o#* }"
 done
 view_since="$(tmux -L "$socket" show -wv -t shop:tests @attention_since)"
@@ -1177,7 +1240,7 @@ same "back: every window in its session at its index, the stubs gone, the view g
 same "the layout of a split window is back" "$(tmux -L "$socket" display -p -t mono:editor '#{window_layout}')" "$mono_layout"
 same "the attention mark is back" "$(tmux -L "$socket" show -wv -t shop:tests @attention)" "wait"
 same "the agent, its tokens, the request, the time and the subagents are back" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent} #{@agent_tokens} #{@attention_what} #{@attention_since} #{@agent_subs}')" "codex 61k Bash: make test $view_since 2"
-same "its model, effort, tool, last answer and title are back" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent_model}|#{@agent_effort}|#{@agent_tool}|#{@agent_last}|#{@agent_title}')" "gpt-5.3 codex|high|Edit: main.go|Done, PR ##7|A title"
+same "its model, effort, tool, last answer, title and context are back" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent_model}|#{@agent_effort}|#{@agent_tool}|#{@agent_last}|#{@agent_title}|#{@agent_window}|#{@agent_fill}')" "gpt-5.3 codex|high|Edit: main.go|Done, PR ##7|A title|272000|44"
 same "no origin marks left on the panes" "$(tmux -L "$socket" list-panes -a -F '#{@view_origin}' | tr -d '\n')" ""
 [[ -f "$work/state/dev/view" ]] && { echo "the record must go with the view" >&2; exit 1; }
 # From the tree: the marks come one by one, the view is built when they stop.
