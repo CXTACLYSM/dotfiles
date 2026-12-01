@@ -342,9 +342,16 @@ case $command in
     # прочитанные из кеша; там же модель и усилие, заголовок — запись
     # ai-title. Codex: event_msg token_count, input_tokens последнего
     # запроса (кеш входит в них) и лимиты, модель и усилие — turn_context.
+    # Лимиты Codex пишет по семействам (limit_id), каждое своим
+    # token_count — следом за основным идут лимиты отдельных моделей;
+    # лимиты аккаунта — семейство codex, как в его /status. Окно
+    # раскладывается по длительности (до суток — 5 часов, дольше —
+    # неделя), а не по месту primary/secondary; окно, которого в новом
+    # снимке нет, остаётся из прежнего.
     # Хвоста журнала хватает; строка, обрезанная хвостом, не разберётся и
     # пропустится. Ответ попадает в журнал уже после хука (у Claude Stop —
     # через ~секунду): счёт сразу, через 1 и через 3 с.
+    had_agent=$(tmux show-options -wv -t "$target" @agent 2>/dev/null)
     count() {
       local n label tenths
       local -a v cmd
@@ -352,7 +359,9 @@ case $command in
             def epoch: if type == "number" then (if . > 100000000000 then . / 1000 else . end | floor)
               elif type == "string" then (try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null)
               else null end;
-            def window($w): if $w == null then ["", ""] else [($w.used_percent // "" | if . == "" then "" else round end), ($w.resets_at // null | epoch // "")] end;
+            def windows($r): [($r.primary // empty | {w: ., slot: (if (.window_minutes // null) == null then "l5" elif .window_minutes <= 1440 then "l5" else "l7" end)}),
+                              ($r.secondary // empty | {w: ., slot: (if (.window_minutes // null) == null then "l7" elif .window_minutes <= 1440 then "l5" else "l7" end)})]
+              | map(select(.w.used_percent != null) | {slot, v: [(.w.used_percent | round), (.w.resets_at // null | epoch // "")]})[];
             reduce (inputs | try fromjson catch empty) as $l ({};
               if $l.type == "assistant" and ($l.isSidechain | not) and $l.message.usage != null then
                 .tokens = ($l.message.usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0))
@@ -360,15 +369,20 @@ case $command in
               elif $l.type == "ai-title" then .title = ($l.aiTitle // .title)
               elif $l.type == "event_msg" and $l.payload.type == "token_count" then
                 .tokens = ($l.payload.info.last_token_usage.input_tokens // .tokens)
-                | .limits = ($l.payload.rate_limits // .limits)
+                | ($l.payload.rate_limits // null) as $r
+                | if $r != null and (($r.limit_id // "codex") | ascii_downcase) == "codex"
+                  then reduce windows($r) as $x (.; .[$x.slot] = $x.v) else . end
               elif $l.type == "turn_context" then
                 .model = ($l.payload.model // .model) | .effort = ($l.payload.effort // .effort)
               else . end)
             | (.tokens // "" | tostring), (.model // "" | if . == "" then "" else short end),
               (.effort // "" | tostring), (.title // "" | clip),
-              (window(.limits.primary)[]), (window(.limits.secondary)[])' 2>/dev/null)}")
+              ((.l5 // ["", ""])[]), ((.l7 // ["", ""])[])' 2>/dev/null)}")
       n=${v[1]-}
       [[ $n == <-> ]] || return 0
+      # Агент закрыт (clear снял @agent), пока шёл повторный счёт: окну
+      # больше нечего показывать.
+      [[ -n $had_agent && -z $(tmux show-options -wv -t "$target" @agent 2>/dev/null) ]] && return 0
       if (( n < 1000 )); then label=$n
       elif (( n < 999500 )); then label=$(( (n + 500) / 1000 ))k
       else tenths=$(( (n + 50000) / 100000 )); label=$(( tenths / 10 )).$(( tenths % 10 ))M
@@ -380,10 +394,12 @@ case $command in
       # Лимиты Codex (5 часов, неделя) — общие на аккаунт.
       if [[ ${v[5]-} == <-> ]]; then
         cmd+=(\; set-option -g @limit_codex_5h $v[5] \; set-option -g @limit_codex_5h_reset "${v[6]-}")
-        [[ ${v[7]-} == <-> ]] && cmd+=(\; set-option -g @limit_codex_7d $v[7] \; set-option -g @limit_codex_7d_reset "${v[8]-}")
+      fi
+      if [[ ${v[7]-} == <-> ]]; then
+        cmd+=(\; set-option -g @limit_codex_7d $v[7] \; set-option -g @limit_codex_7d_reset "${v[8]-}")
       fi
       tmux "${cmd[@]}" 2>/dev/null
-      if [[ ${v[5]-} == <-> ]]; then limits; fi
+      if [[ ${v[5]-} == <-> || ${v[7]-} == <-> ]]; then limits; fi
       return 0
     }
     count

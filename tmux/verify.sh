@@ -686,6 +686,15 @@ TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" sub start
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" wait
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" clear
 same "clear: the tokens, the agent, the time, the request and the subagents go too" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent_tokens}#{@agent}#{@attention_since}#{@attention_what}#{@agent_subs}')" ""
+# The count is taken again after 1 and 3 s: an agent closed meanwhile
+# (SessionEnd) does not get its tokens back.
+tmux -L "$socket" set-option -w -t shop:tests @agent claude
+TMUX="$asock,0,0" "$attention" tokens -t shop:tests "$transcript" &
+late_count=$!
+sleep 0.5
+TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:tests)" "$attention" clear
+wait "$late_count"
+same "a closed agent: a late count writes nothing" "$(tmux -L "$socket" display -p -t shop:tests '#{@agent_tokens}#{@agent}#{@agent_model}')" ""
 for w in editor server; do TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:$w)" "$attention" clear; done
 # ask: the permission prompt of an agent. No hook comes when it is
 # answered (the next one comes after the approved command has run), so
@@ -917,6 +926,22 @@ TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/codex-limits.jsonl"
 same "codex journal: tokens, model, effort" "$(show_w shop:editor '#{@agent_tokens}|#{@agent_model}|#{@agent_effort}')" "12k|gpt-5.3 codex|high"
 same "codex journal: the limits" "$(tmux -L "$socket" show -gv @limit_codex_5h)|$(tmux -L "$socket" show -gv @limit_codex_7d)" "92|3"
 has "from 90 %: the limits of Codex out of the tree too, red" "$(tmux -L "$socket" show -gv @agent_limits_alert)" "5ч #[fg=#f38ba8]92%"
+# Codex writes a token_count per family of limits (limit_id): the one of
+# the account (codex) first, then those of single models, often with one
+# window. The limits shown are of codex, each window by its length, not by
+# its place; a window missing from a newer snapshot stays.
+printf '%s\n' \
+  "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":12,\"window_minutes\":300,\"resets_at\":$((now + 1800))},\"secondary\":{\"used_percent\":47,\"window_minutes\":10080,\"resets_at\":$((now + 400000))}}}}" \
+  "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex_bengalfox\",\"primary\":{\"used_percent\":3,\"window_minutes\":300,\"resets_at\":$((now + 1800))}}}}" \
+  "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":7000}},\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":13,\"window_minutes\":300,\"resets_at\":$((now + 1800))}}}}" > "$work/codex-families.jsonl"
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/codex-families.jsonl"
+same "codex: the limits of the account, not of a single model; the week kept" "$(tmux -L "$socket" show -gv @limit_codex_5h)|$(tmux -L "$socket" show -gv @limit_codex_7d)" "13|47"
+printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7000}},"rate_limits":{"primary":{"used_percent":61,"window_minutes":10080,"resets_at":%s}}}}\n' $((now + 400000)) > "$work/codex-weekly.jsonl"
+tmux -L "$socket" set-option -gu @limit_codex_7d
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/codex-weekly.jsonl"
+same "codex: a weekly window in the place of primary is the week" "$(tmux -L "$socket" show -gv @limit_codex_7d)" "61"
+# Back to the numbers the checks below draw.
+TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/codex-limits.jsonl"
 # A turn ended by an API error: ✗ and the reason; a limit says when it resets.
 tmux -L "$socket" set-option -w -t shop:tests @agent_tokens 41k
 hook shop:tests '{"error":"rate_limit","error_details":"429"}' fail -i -a claude
