@@ -56,6 +56,16 @@ has() {
   fi
 }
 
+# The counters of tokens of the checks (attention tokens in the background
+# of tmux, one per window, seconds long) are done: a count asked directly
+# then runs itself, it is not handed over to one of them.
+wait_counters() {
+  for _ in $(seq 1 60); do
+    pgrep -f "attention tokens -t .* $work/" >/dev/null || return 0
+    sleep 0.1
+  done
+}
+
 commit() {
   git -C "$1" -c user.name=fixture -c user.email=fixture@localhost commit -q --allow-empty -m "${2:-fixture}"
 }
@@ -68,7 +78,10 @@ step "tmux.conf"
 tmux -L "$socket" -f /dev/null new-session -d -s probe -x 120 -y 30
 tmux -L "$socket" source-file "$here/tmux.conf"
 right="$(tmux -L "$socket" show -gv status-right)"
-[[ "$right" == *git-status.sh* ]] || { echo "status-right without git-status.sh: $right" >&2; exit 1; }
+# What needs a process on the right of the bar is one #() job: each job
+# that ends redraws the status line, and the open tree is built again.
+[[ "$right" == *"#(~/.config/dotfiles/tmux/status-right "* ]] || { echo "status-right without tmux/status-right: $right" >&2; exit 1; }
+same "status-right: one job" "$(grep -o '#(' <<<"$right" | wc -l | tr -d ' ')" "1"
 # The session of a task is "project@branch": the project in its own plate,
 # the branch in a second one; a plain session has one plate. The current
 # window is a plate without the underline tmux adds by default; the index
@@ -93,7 +106,7 @@ same "active pane border" "$(tmux -L "$socket" show -gv pane-active-border-style
 palette="${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/core/opt/catppuccin/lua/catppuccin/palettes/mocha.lua"
 if [[ -f "$palette" ]]; then
   allowed=" $(grep -o '#[0-9a-fA-F]\{6\}' "$palette" | tr 'A-F' 'a-f' | tr '\n' ' ') #2a2b3c "
-  for file in "$here"/tmux.conf "$here"/attention "$here"/view "$here"/git-status.sh "$here"/deadline.sh "$here"/deadline-view.sh "$here/../git/lazygit.yml"; do
+  for file in "$here"/tmux.conf "$here"/attention "$here"/view "$here"/status-right "$here"/git-status.sh "$here"/deadline.sh "$here"/deadline-view.sh "$here/../git/lazygit.yml"; do
     for colour in $(grep -o '#[0-9a-fA-F]\{6\}' "$file" | tr 'A-F' 'a-f' | sort -u); do
       [[ "$allowed" == *" $colour "* ]] || { echo "$(basename "$file"): $colour is not in the catppuccin mocha palette of nvim" >&2; exit 1; }
     done
@@ -113,9 +126,15 @@ hooks="$(tmux -L "$socket" show-hooks -g | grep -c 'dev -s -q')"
 same "the hooks of a session entered" "$(tmux -L "$socket" show-hooks -g client-session-changed | sed 's/ .*attention seen.*/ seen/; s/ .*dev -c.*/ check/; s/ .*dev -s.*/ snapshot/; s/ .*@cmd.*/ cmd/' | tr '\n' ' ')" "client-session-changed[0] cmd client-session-changed[1] check client-session-changed[2] seen client-session-changed[3] snapshot "
 # The tree: its format in @tree_format (tmux/order opens it again the same
 # way), no keys of lines; S-Up/S-Down and K/J reorder sessions in the tree.
-has "prefix s: the tree of the format @tree_format" "$(tmux -L "$socket" list-keys -T prefix s)" 'choose-tree -Zs -F "#{E:@tree_format}"'
+has "prefix s: the tree of the format @tree_format, without the preview (v shows it)" "$(tmux -L "$socket" list-keys -T prefix s)" 'choose-tree -NZs -F "#{E:@tree_format}"'
 has "prefix s: the tree without keys of lines" "$(tmux -L "$socket" list-keys -T prefix s)" "-K ''"
-has "tmux/order opens the tree as prefix s does" "$(cat "$here/order")" "choose-tree -t \$pane -Zs -K '' -F '#{E:@tree_format}'"
+# Nothing runs before the tree opens: the width of the column of names is
+# counted by the hooks of sessions.
+[[ "$(tmux -L "$socket" list-keys -T prefix s)" != *run-shell* ]] || { echo "prefix s runs a process before the tree: $(tmux -L "$socket" list-keys -T prefix s)" >&2; exit 1; }
+for event in session-created session-renamed session-closed; do
+  has "the width of names in the tree: the hook $event" "$(tmux -L "$socket" show-hooks -g "$event")" "order width"
+done
+has "tmux/order opens the tree as prefix s does" "$(cat "$here/order")" "choose-tree -t \$pane -NZs -K '' -F '#{E:@tree_format}'"
 for key in S-Up K S-Down J; do
   has "$key: in the tree the order of sessions, elsewhere the key itself" "$(tmux -L "$socket" list-keys -T root "$key")" "tmux/order"
 done
@@ -446,6 +465,20 @@ same "dev -w (list)" "$("$dev" -w | tr '\n' ' ')" "team:   $work/proj "
 same "dev -d -w" "$("$dev" -d -w team)" "proj"
 tmux has-session -t '=proj'
 if "$dev" -w nowhere 2>/dev/null; then echo "an unknown set opened" >&2; exit 1; fi
+# dev -c writes the plate of a problem only when it changes: every write of
+# an option redraws tmux, and the check runs at each entering of a session.
+tmux new-session -d -s calm -c "$work/other"
+tmux set -t '=calm:' @dev_root "$work/other"
+sleep 0.5
+tmux set-hook -g after-set-option 'set -gF @writes "#{e|+:#{?@writes,#{@writes},0},1}"'
+tmux set -g @writes 0
+"$dev" -c -q calm
+same "dev -c: no problem, no plate, nothing written" "$(( $(tmux show -gv @writes) - 1 ))" "0"
+tmux set -t '=calm:' @dev_warn 'old news'
+tmux set -g @writes 0
+"$dev" -c -q calm
+same "dev -c: a stale plate goes, one write" "$(( $(tmux show -gv @writes) - 1 )):$(tmux show -t '=calm:' -qv @dev_warn)" "1:"
+tmux set-hook -gu after-set-option
 tmux kill-server
 unset DEV_SETS DEV_LAYOUTS DEV_PROJECT_ROOTS
 echo "DEV_SESSIONS_OK"
@@ -465,12 +498,29 @@ TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:editor)" "$attention" done
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of billing:tests)" "$attention" wait
 same "marks on the windows" "$(TMUX="$asock,0,0" "$attention" list | sort | tr '\t\n' ' ;')" "billing tests wait;shop editor done;shop tests wait;"
 ( unset TMUX TMUX_PANE; "$attention" wait; ) && echo "  outside tmux: quiet"
-same "the counter of waiting windows" "$(TMUX="$asock,0,0" "$attention" status)" "#[fg=#1e1e2e,bg=#f9e2af,bold] ? 2 #[default] "
+# The counter of waiting windows is a format: no process, it changes in the
+# redraw of the mark itself; attention status prints nothing.
+same "the counter of waiting windows" "$(tmux -L "$socket" display -p -t shop:editor '#{E:@status_waiting}')" "#[fg=#1e1e2e,bg=#f9e2af,bold] ? 2 #[default] "
+same "attention status prints nothing" "$(TMUX="$asock,0,0" "$attention" status)" ""
+# The plate of the view (prefix S) is a format too: while its session is.
+tmux -L "$socket" new-session -d -s view -x 120 -y 24 -c "$work"
+same "the plate of the view while it is open" "$(tmux -L "$socket" display -p -t shop:editor '#{E:@status_view}')" "#[fg=#1e1e2e,bg=#89b4fa,bold] view #[default] "
+tmux -L "$socket" kill-session -t view
+same "the plate of the view goes with it" "$(tmux -L "$socket" display -p -t shop:editor '#{E:@status_view}')" ""
+# What needs a process is one job: one line; the plate of a problem of the
+# project in it is a format of @dev_warn, so tmux shows it at once with the
+# option.
+job="$(TMUX="$asock,0,0" "$here/status-right" "$work")"
+[[ "$job" != *$'\n'* ]] || { echo "tmux/status-right printed more than one line: $job" >&2; exit 1; }
+tmux -L "$socket" set -t shop @dev_warn 'GOPROXY недоступен'
+has "the job: the plate of the problem of the project" "$(tmux -L "$socket" display -p -t shop:editor "$job")" "⚠ GOPROXY недоступен"
+tmux -L "$socket" set -t shop -u @dev_warn
+[[ "$(tmux -L "$socket" display -p -t shop:editor "$job")" != *"⚠ GOPROXY"* ]] || { echo "the job: a plate without a problem" >&2; exit 1; }
 has "the status bar: ? at the waiting window" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{E:window-status-format}}')" 'tests#[fg=#f9e2af,bold] ?'
 has "the status bar: ✓ at the finished one" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{E:window-status-format}}')" 'editor#[fg=#a6e3a1] ✓'
-has "status-right counts the waiting windows" "$(tmux -L "$socket" show -gv status-right)" 'attention status'
+has "status-right counts the waiting windows" "$(tmux -L "$socket" show -gv status-right)" '#{E:@status_waiting}'
 tree="$(tmux -L "$socket" show -gv @tree_format)"
-has "prefix s is the tree with the marks" "$(tmux -L "$socket" list-keys -T prefix s)" 'choose-tree -Zs -F "#{E:@tree_format}"'
+has "prefix s is the tree with the marks" "$(tmux -L "$socket" list-keys -T prefix s)" 'choose-tree -NZs -F "#{E:@tree_format}"'
 has "the session line lists the waiting windows" "$tree" '#{W:#{?#{==:#{@attention},wait}'
 same "the session line rendered" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{?#{==:#{@attention},wait},? #{window_name} ,}}#{W:#{?#{==:#{@attention},done},✓ #{window_name} ,}}')" "? tests ✓ editor "
 # The column of window counts follows the longest session name, however
@@ -492,6 +542,14 @@ columns="$(printf '%s\n' "$tree_screen" | awk '/^[+-] [^ ]/ { print index($0, " 
 same "the window counts in one column, after the longest name ($long)" "$columns" "$(( 2 + ${#long} + 1 + 1 + 2 + 1 )) "
 tmux -L verify-outer kill-server
 tmux -L "$socket" kill-session -t "$long"
+# The width follows the sessions (their hooks, in the background): a closed
+# long name gives its place back, a renamed one takes it.
+for _ in $(seq 1 30); do [[ "$(tmux -L "$socket" show -gv @tree_name_width)" == 7 ]] && break; sleep 0.1; done
+same "the width of names after the long session closed (billing)" "$(tmux -L "$socket" show -gv @tree_name_width)" "7"
+tmux -L "$socket" rename-session -t billing billing-and-more
+for _ in $(seq 1 30); do [[ "$(tmux -L "$socket" show -gv @tree_name_width)" == 16 ]] && break; sleep 0.1; done
+same "the width of names after a rename" "$(tmux -L "$socket" show -gv @tree_name_width)" "16"
+tmux -L "$socket" rename-session -t billing-and-more billing
 # Entering a window: done is seen and goes, wait stays until the agent answers.
 tmux -L "$socket" select-window -t shop:tests
 sleep 0.5
@@ -508,7 +566,7 @@ has "the tree: the window line says it works (or with what tool)" "$tree" '#{?#{
 has "the tree: the session line lists the working windows" "$tree" '#{W:#{?#{==:#{@attention},busy},#[fg=#89b4fa]⋯ '
 same "the session line rendered with a working window" "$(tmux -L "$socket" display -p -t shop:editor '#{W:#{?#{==:#{@attention},busy},⋯ #{window_name} ,}}')" "⋯ editor ⋯ tests "
 TMUX="$asock,0,0" TMUX_PANE="$(pane_of shop:editor)" "$attention" clear
-same "no counter without waiting windows" "$(TMUX="$asock,0,0" "$attention" status)" ""
+same "no counter without waiting windows" "$(tmux -L "$socket" display -p -t shop:editor '#{E:@status_waiting}')" ""
 # done at the window in sight (a client with the focus shows it) is no news:
 # no ✓ there; without the focus it is; the focus back marks it seen. The
 # client is real, nested in an outer server; the focus comes as the
@@ -568,6 +626,23 @@ sleep 0.5
 printf '{"type":"assistant","message":{"usage":{"input_tokens":4200}}}\n' >> "$late"
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [[ "$(tmux -L "$socket" show -wv -t shop:server @agent_tokens 2>/dev/null)" == 4k ]] && break; sleep 0.2; done
 same "an answer written after the hook is counted" "$(tmux -L "$socket" show -wv -t shop:server @agent_tokens 2>/dev/null)" "4k"
+# One counter per window: tool calls come in tens a turn, and a burst of
+# hooks runs one count over the journal at a time; the last answer wins.
+burst="$work/burst.jsonl"
+: > "$burst"
+most=0
+for i in 1 2 3 4 5 6; do
+  printf '{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":%d}}}\n' $(( i * 1000 )) >> "$burst"
+  jq -n --arg t "$burst" '{hook_event_name: "PreToolUse", transcript_path: $t, tool_name: "Bash", tool_input: {command: "true"}}' |
+    TMUX="$asock,0,0" TMUX_PANE="$(pane_of billing:editor)" "$attention" busy -i -a claude
+  sleep 0.1
+  now_counting="$(pgrep -f "attention tokens -t .* $burst" | wc -l | tr -d ' ')"
+  if (( now_counting > most )); then most=$now_counting; fi
+done
+same "a burst of hooks: counters of one window at once" "$most" "1"
+for _ in $(seq 1 30); do [[ "$(tmux -L "$socket" show -wv -t billing:editor @agent_tokens 2>/dev/null)" == 6k ]] && break; sleep 0.2; done
+same "a burst of hooks: the last answer counted" "$(tmux -L "$socket" show -wv -t billing:editor @agent_tokens 2>/dev/null)" "6k"
+wait_counters
 printf '{"type":"assistant","message":{"usage":{"input_tokens":950}}}\n' > "$work/small.jsonl"
 printf '{"type":"assistant","message":{"usage":{"input_tokens":1234567}}}\n' > "$work/big.jsonl"
 TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/small.jsonl"
@@ -587,6 +662,7 @@ done
 # zsh reads a script as it runs: a background tokens (seconds long) whose
 # file is rewritten meanwhile (git pull, an edit) must not read on from its
 # old place in the new text and run pieces of it.
+wait_counters
 cp "$attention" "$work/attention-copy"
 TMUX="$asock,0,0" "$work/attention-copy" tokens -t shop:editor "$work/big.jsonl" 2>"$work/rewrite.err" &
 copy_job=$!
@@ -689,6 +765,7 @@ same "clear: the tokens, the agent, the time, the request and the subagents go t
 # The count is taken again after 1 and 3 s: an agent closed meanwhile
 # (SessionEnd) does not get its tokens back.
 tmux -L "$socket" set-option -w -t shop:tests @agent claude
+wait_counters
 TMUX="$asock,0,0" "$attention" tokens -t shop:tests "$transcript" &
 late_count=$!
 sleep 0.5
@@ -973,10 +1050,30 @@ TMUX="$asock,0,0" "$attention" status >/dev/null
 # The tree on a real client: the session line — the model family and the
 # tokens; the window lines — what, since when, the model and the effort;
 # the bottom line — the limits while the tree is open, from 90 % always.
+# Shell commands of windows without an agent: the marks of the status bar
+# (● runs, ✓ ended, ✗ failed) in the tree too; a window of an agent shows
+# the agent, not the command it runs in.
+tmux -L "$socket" new-window -d -t shop -n build -c "$work"
+tmux -L "$socket" set-option -w -t shop:build @cmd fail
+tmux -L "$socket" set-option -w -t shop:server @cmd run
 tmux -L verify-outer -f /dev/null new-session -d -x 150 -y 30 "TERM=xterm-256color TMUX= tmux -L $socket attach -t mono"
 sleep 1
 tree_open
 line="$(tmux -L verify-outer capture-pane -p | grep -m1 'shop:')"
+has "the session line: the failed command of a window without an agent" "$line" "✗ build"
+[[ "$line" != *"● server"* ]] || { echo "the window of an agent shows the mark of its command: $line" >&2; exit 1; }
+# The count of windows is grey: the eye looks for the marks (tmux joins it
+# with the grey ":" of the name into one run of the colour).
+grey_count=$'\e\\[38;2;108;112;134m[^\e]*[0-9]+ windows'
+[[ "$(tmux -L verify-outer capture-pane -p -e | grep -m1 'shop')" =~ $grey_count ]] || { echo "the count of windows is not grey: $(tmux -L verify-outer capture-pane -p -e | grep -m1 'shop' | cat -v)" >&2; exit 1; }
+# Without the preview: the lines say what is in the windows, and the
+# preview is half the work of each redraw of the tree; v shows it.
+[[ "$(tmux -L verify-outer capture-pane -p)" != *"(sort:"* ]] || { echo "the tree opened with the preview" >&2; exit 1; }
+tmux -L verify-outer send-keys v
+sleep 0.4
+has "v: the preview" "$(tmux -L verify-outer capture-pane -p)" "(sort:"
+tmux -L verify-outer send-keys v v
+sleep 0.4
 has "the session line: ✗, the family of the model and the tokens" "$line" "tests opus 41k"
 has "the session line: Codex with its family and tokens" "$line" "editor gpt-5.3 12k"
 has "the bottom line in the tree: the limits of both agents" "$(tmux -L verify-outer capture-pane -p | tail -n 1)" "5ч 82% до $(date -r "$reset5" +%H:%M)"
@@ -988,6 +1085,7 @@ screen="$(tmux -L verify-outer capture-pane -p)"
 has "the window line: the start of the answer" "$(printf '%s\n' "$screen" | grep ': editor')" "✓ «ok»"
 has "the window line: the model and the effort" "$(printf '%s\n' "$screen" | grep ': editor')" "gpt-5.3 codex high 12k"
 has "the window line: the turn ended by the limit" "$(printf '%s\n' "$screen" | grep ': tests')" "✗ лимит до $(date -r "$reset5" +%H:%M)"
+has "the window line: the mark of the command in the place of the icon" "$(printf '%s\n' "$screen" | grep ': build')" "build             ✗"
 has "the window line: since when, the model" "$(printf '%s\n' "$screen" | grep ': tests')" "с $(show_w shop:tests '#{t/p:@attention_since}')  opus 5.5 max"
 tmux -L verify-outer send-keys q
 sleep 0.4
@@ -1000,6 +1098,24 @@ same "entering: the ✗ seen" "$(show_w shop:tests '#{@attention}')" ""
 TMUX="$asock,0,0" "$attention" clear -t shop:editor
 same "clear: the model, the effort, the tool, the answer, the title go too" "$(show_w shop:editor '#{@agent_model}#{@agent_effort}#{@agent_tool}#{@agent_last}#{@agent_title}')" ""
 tmux -L verify-outer kill-server
+# Every write of an option makes tmux redraw all its clients and build the
+# open tree again, and hooks come in tens a turn: an event writes only what
+# changed (counted by the hook after-set-option).
+tmux -L "$socket" set-hook -g after-set-option 'set -gF @writes "#{e|+:#{?@writes,#{@writes},0},1}"'
+writes() { tmux -L "$socket" set -g @writes 0; "$@" >/dev/null; sleep 0.2; echo $(( $(tmux -L "$socket" show -gv @writes) - 1 )); }
+tool='{"model":"claude-opus-5-5","tool_name":"Bash","tool_input":{"command":"go vet ./..."}}'
+hook shop:server "$tool" busy -i -a claude
+same "writes: the same tool call again" "$(writes hook shop:server "$tool" busy -i -a claude)" "0"
+same "writes: a tool call ended, the agent works on (PostToolUse)" "$(writes hook shop:server '{}' busy -a claude)" "0"
+same "writes: another tool, only it" "$(writes hook shop:server '{"model":"claude-opus-5-5","tool_name":"Read","tool_input":{"file_path":"/w/a.go"}}' busy -i -a claude)" "1"
+hook shop:tests "$line_json" line -a claude
+same "writes: the same status line of Claude again" "$(writes hook shop:tests "$line_json" line -a claude)" "0"
+same "writes: the periodic status, nothing changed (the limits line too)" "$(writes env TMUX="$asock,0,0" "$attention" status)" "0"
+same "writes: entering a window without ✓ or ✗" "$(writes env TMUX="$asock,0,0" "$attention" seen -t shop:server)" "0"
+same "writes: a subagent stopped when none runs" "$(writes hook shop:server '{}' sub stop)" "0"
+TMUX="$asock,0,0" "$attention" clear -t shop:server
+same "writes: clear of a closed agent" "$(writes env TMUX="$asock,0,0" "$attention" clear -t shop:server)" "0"
+tmux -L "$socket" set-hook -gu after-set-option
 tmux -L "$socket" kill-server
 echo "TREE_AGENTS_OK"
 
@@ -1045,13 +1161,15 @@ done
 view_since="$(tmux -L "$socket" show -wv -t shop:tests @attention_since)"
 mono_layout="$(tmux -L "$socket" display -p -t mono:editor '#{window_layout}')"
 has "prefix S toggles the view" "$(tmux -L "$socket" list-keys -T prefix S)" 'view toggle'
-has "status-right names the view" "$(tmux -L "$socket" show -gv status-right)" 'view status'
-same "no view: no badge" "$(TMUX="$asock,0,0" "$view" status)" ""
+# The badge of the view is a format of status-right (@status_view): it
+# comes and goes with the session of the view, no process.
+has "status-right names the view" "$(tmux -L "$socket" show -gv status-right)" '#{E:@status_view}'
+same "no view: no badge" "$(tmux -L "$socket" display -p -t shop:tests '#{E:@status_view}')" ""
 TMUX="$asock,0,0" "$view" make shop:tests billing:tests mono:editor
 same "the view holds the panes of the three windows" "$(tmux -L "$socket" list-panes -t view -F '#{@view_origin}' | sort | tr '\n' ' ')" "billing:tests mono:editor mono:editor shop:tests "
 same "the windows left their sessions, a stub keeps a session alive" "$(tmux -L "$socket" list-windows -a -F '#{session_name}:#{window_index}=#{window_name}' | tr '\n' ' ')" "billing:1=· mono:1=· shop:1=editor shop:2=server view:1=view "
 same "the view window names its panes" "$(tmux -L "$socket" show -wv -t view:1 pane-border-status)" "top"
-same "the badge while the view is open" "$(TMUX="$asock,0,0" "$view" status)" "#[fg=#1e1e2e,bg=#89b4fa,bold] view #[default] "
+same "the badge while the view is open" "$(tmux -L "$socket" display -p -t shop:tests '#{E:@status_view}')" "#[fg=#1e1e2e,bg=#89b4fa,bold] view #[default] "
 has "the record of where each window came from" "$(cat "$work/state/dev/view")" "$(printf 'W\t%s\tshop\t3\ttests' "$(tmux -L "$socket" display -p -t view:1.3 '#{@view_origin}' >/dev/null; echo '@2')")"
 if TMUX="$asock,0,0" "$view" make billing:tests 2>/dev/null; then echo "a second view must be refused" >&2; exit 1; fi
 TMUX="$asock,0,0" "$view" back

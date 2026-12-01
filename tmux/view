@@ -18,7 +18,6 @@
 #                          tmux зовёт это для каждого помеченного окна,
 #                          вид собирается, когда отметки перестали приходить
 #   view back              вернуть окна, закрыть вид
-#   view status            «view» для статус-бара, пока вид открыт
 #
 # Окно, последнее в своей сессии, оставляет после себя окно-заглушку «·»,
 # чтобы сессия не закрылась; при возврате заглушка убирается. Запись о
@@ -331,7 +330,6 @@ case ${1-} in
   pick)      pick ${2-} ;;
   flush)     flush ;;
   back)      back ;;
-  status)    has_view && print -r -- '#[fg=#1e1e2e,bg=#89b4fa,bold] view #[default] ' ;;
   toggle)
     if has_view; then
       back
@@ -339,5 +337,5 @@ case ${1-} in
       tmux display-popup -E -w 100% -h 100% -T " вид: окна из разных сессий " "${(q)self} select"
     fi
     ;;
-  *) die "toggle|select|make ЦЕЛЬ…|pick ЦЕЛЬ|back|status" ;;
+  *) die "toggle|select|make ЦЕЛЬ…|pick ЦЕЛЬ|back" ;;
 esac

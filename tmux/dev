@@ -194,12 +194,16 @@ check() {
   check_net
 
   if [[ -n $session ]] && tmux has-session -t "=$session" 2>/dev/null; then
+    # Плашка пишется, только если изменилась: запись опции перерисовывает
+    # tmux целиком, а проверка идёт при каждом входе в сессию.
+    local was
+    was=$(tmux show-options -qv -t "=$session:" @dev_warn 2>/dev/null)
     if (( $#problems )); then
       local badge=$problems[1]
       (( $#problems > 1 )) && badge+=" · +$(( $#problems - 1 ))"
-      tmux set -t "=$session:" @dev_warn $badge
+      [[ $was == "$badge" ]] || tmux set -t "=$session:" @dev_warn $badge
     else
-      tmux set -t "=$session:" -u @dev_warn
+      [[ -z $was ]] || tmux set -t "=$session:" -u @dev_warn
     fi
   fi
 

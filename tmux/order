@@ -15,6 +15,10 @@
 #                               в tmux 3.8
 #   order apply                 выстроить открытые сессии по сохранённому
 #                               порядку (dev -r после восстановления)
+#   order width                 ширина колонки имён в дереве
+#                               (@tree_name_width) — по самому длинному
+#                               имени сессии; зовут хуки создания,
+#                               переименования и закрытия сессий в tmux.conf
 #
 # Порядок — ~/.local/state/dev/order, по имени на строку: закрытые сессии
 # остаются там на своих местах, новые встают в конец. Пока сессии
@@ -162,7 +166,7 @@ case ${1:-} in
     # tmux.conf), одной командой — без мигания: сессии свёрнуты, курсор на
     # переставленной.
     k=${want[(ie)$name]}
-    cmd=(send-keys -t $pane q \; choose-tree -t $pane -Zs -K '' -F '#{E:@tree_format}' \; send-keys -t $pane g)
+    cmd=(send-keys -t $pane q \; choose-tree -t $pane -NZs -K '' -F '#{E:@tree_format}' \; send-keys -t $pane g)
     (( k > 1 )) && cmd+=(\; send-keys -t $pane -N $(( k - 1 )) j)
     tmux "${cmd[@]}"
     ;;
@@ -177,8 +181,19 @@ case ${1:-} in
     trap 'tmux set -gu @order_busy' EXIT
     line_up $want
     ;;
+  width)
+    # Хуки сессий приходят пачкой (dev -r поднимает их десятком): под
+    # замком считает по очереди, последний — по итогу. Опция пишется, только
+    # если ширина изменилась: запись перерисовывает tmux целиком.
+    : >> $state_dir/width.lock 2>/dev/null && zsystem flock -t 5 $state_dir/width.lock 2>/dev/null
+    width=$(tmux list-sessions -F '#{w:session_name}' 2>/dev/null | sort -n | tail -1)
+    if [[ -n $width && $width != $(tmux show-options -gv @tree_name_width 2>/dev/null) ]]; then
+      tmux set-option -g @tree_name_width $width 2>/dev/null
+    fi
+    exit 0
+    ;;
   *)
-    print -u2 -r -- "order: up|down ЦЕЛЬ КЛИЕНТ или apply (см. начало ${0:t})"
+    print -u2 -r -- "order: up|down ЦЕЛЬ КЛИЕНТ, apply или width (см. начало ${0:t})"
     exit 2 ;;
 esac
 exit

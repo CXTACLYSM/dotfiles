@@ -32,20 +32,24 @@
 #                                       закрыт)
 #   attention seen [-t ЦЕЛЬ]            вход в окно: done и fail гаснут, wait
 #                                       остаётся — подтверждение ещё не дано
-#   attention status                    сегмент status-right: «? N» — сколько
-#                                       окон ждут подтверждения во всех сессиях;
-#                                       пусто, если ни одно. Заодно (он и так
-#                                       идёт каждые 2 с): ⋯ гаснет у Claude,
-#                                       который сам сообщил, что ждёт ввода
-#                                       (Esc своего хука не даёт), и лимиты,
-#                                       чьё окно уже сбросилось, обнуляются
+#   attention status                    периодическая часть status-right (её
+#                                       зовёт tmux/status-right каждые 2 с),
+#                                       сама ничего не печатает: ⋯ гаснет у
+#                                       Claude, который сам сообщил, что ждёт
+#                                       ввода (Esc своего хука не даёт), и
+#                                       строка лимитов собирается заново, если
+#                                       окно лимита сбросилось. Счётчик «? N»
+#                                       ждущих окон — формат @status_waiting
+#                                       в tmux.conf
 #   attention list                      окна с метками: сессия, окно, состояние
 #                                       (TSV; для проверок и списков)
 #   attention tokens -t ЦЕЛЬ ЖУРНАЛ     по журналу Claude Code или Codex
 #                                       (JSONL): токены контекста
 #                                       (@agent_tokens, «98k»), модель и усилие,
 #                                       у Claude — заголовок сессии, у Codex —
-#                                       лимиты
+#                                       лимиты. Счётчик один на окно: хук,
+#                                       пришедший во время счёта, только
+#                                       просит посчитать заново
 #   attention line                      строка состояния Claude Code (statusLine
 #                                       в ~/.claude/settings.json): на stdin —
 #                                       её JSON; модель, усилие и лимиты
@@ -65,6 +69,8 @@
 # из журнала) — глобальные опции @limit_claude_5h и подобные; из них
 # собирается готовая строка @agent_limits: её показывает status-right,
 # пока открыто дерево, а @agent_limits_alert — только лимиты от 90 %.
+# Строка собирается заново, только когда меняются значения или окно
+# лимита сбрасывается (её ключ — @agent_limits_key).
 #
 # Вне tmux (нет $TMUX_PANE и -t) команда ничего не делает и не шумит: тот
 # же хук работает и в терминале без tmux. Без -i ввод не читается (кроме
@@ -111,51 +117,56 @@ jq_short='def short: tostring | sub("\\[.*\\]$"; "")
     else sub("-codex"; " codex") end;
   def clip: tostring | gsub("\\s+"; " ") | sub("^ "; "") | .[0:200];'
 
-if [[ -n $agent && -n $target && $command == (wait|ask|done|busy|turn|fail|start|line) ]]; then
-  tmux set-option -w -t "$target" @agent $agent 2>/dev/null
-fi
+# Опции окна агента, которые пишут хуки, и глобальные: лимиты тарифов и
+# ключ их строки (limits ниже).
+win_keys=(@agent @agent_model @agent_effort @agent_tool @agent_last @agent_title @agent_tokens
+  @agent_subs @attention @attention_since @attention_what @attention_ask)
+limit_keys=(@limit_claude_5h @limit_claude_5h_reset @limit_claude_7d @limit_claude_7d_reset
+  @limit_codex_5h @limit_codex_5h_reset @limit_codex_7d @limit_codex_7d_reset @agent_limits_key)
 
-# JSON хука: журнал, модель и — по событию — что ждёт ответа (инструмент и
-# его главный аргумент: команда, имя файла, адрес, шаблон; или текст
-# вопроса), последний ответ, ошибка, заголовок сессии. Пробелы и переводы
-# строк сжаты; обрезает дерево.
-what= model= title= last= error= details=
-if (( input )) && [[ -n $target ]]; then
-  fields=("${(@f)$(jq -r "$jq_short"'
-    (.transcript_path // ""),
-    (if .tool_name then
-       .tool_name + ((.tool_input // {})
-         | (.command // (.file_path | if . then split("/") | last else null end)
-            // .url // .pattern // .query // .path // .description)
-         | if . == null then "" else ": " + clip end)
-     elif .message then .message | clip
-     else "" end),
-    (.model | if type == "object" then .id else . end // "" | if . == "" then "" else short end),
-    (.session_title // "" | clip),
-    (.last_assistant_message // "" | clip),
-    (.error // "" | tostring),
-    (.error_details // "" | clip)' 2>/dev/null)}")
-  transcript=${fields[1]-} what=${fields[2]-} model=${fields[3]-} title=${fields[4]-}
-  last=${fields[5]-} error=${fields[6]-} details=${fields[7]-}
-  # Токены — в фоне сервера tmux, как наблюдатель ask. run-shell раскрывает
-  # форматы (#{…}) в команде: # в пути удваивается.
-  if [[ -n $transcript ]]; then
-    transcript=${(q)transcript}
-    tmux run-shell -b "${(q)0:A} tokens -t ${(q)target} ${transcript//\#/##}" 2>/dev/null || true
-  fi
-  [[ -n $model ]] && tmux set-option -w -t "$target" @agent_model "$model" 2>/dev/null
-  case $command in
-    wait|ask)
-      if [[ -n $what ]]; then
-        tmux set-option -w -t "$target" @attention_what "$(hashes $what)" 2>/dev/null
-      else
-        tmux set-option -wu -t "$target" @attention_what 2>/dev/null
-      fi ;;
-    busy) [[ -n $what ]] && tmux set-option -w -t "$target" @agent_tool "$(hashes $what)" 2>/dev/null ;;
-    done) [[ -n $last ]] && tmux set-option -w -t "$target" @agent_last "$(hashes $last)" 2>/dev/null ;;
-    start) [[ -n $title ]] && tmux set-option -w -t "$target" @agent_title "$(hashes $title)" 2>/dev/null ;;
-  esac
-fi
+# Опции — одним чтением и одной записью. Любой set-option (и своих
+# @-опций тоже) заставляет tmux 3.8 перерисовать все клиенты целиком, а
+# открытое дерево prefix s — собрать заново; хуки же приходят десятками за
+# ход. Поэтому событие — одно чтение (cur: опции окна ЦЕЛИ, глобальные,
+# переменные вроде window_id) и одна команда tmux с тем, что изменилось:
+# want — опции окна, gwant — глобальные (пустое — снять), also — ещё
+# команды той же записи (условие внутри tmux, run-shell). Не изменилось
+# ничего — нет и команды: busy после busy, та же модель, та же строка
+# состояния. refresh-client не нужен: запись сама перерисовывает статус.
+typeset -A cur want gwant
+typeset -a also
+read_opts() {
+  local f= k i=0
+  local -a v t
+  for k; do f+="#{$k}"$'\x1f'; done
+  [[ -n $target ]] && t=(-t "$target")
+  v=("${(@ps:\x1f:)$(tmux display-message -p "${t[@]}" "$f" 2>/dev/null)}")
+  for k; do cur[$k]=${v[++i]-}; done
+}
+write() {
+  local k v
+  local -a cmd
+  for k in ${(ok)want}; do
+    v=${want[$k]}
+    (( ${+cur[$k]} )) && [[ ${cur[$k]} == "$v" ]] && continue
+    # «;» в конце слова tmux счёл бы концом команды, «\;» хранит как «;».
+    [[ $v == *';' ]] && v="${v%;}\\;"
+    if [[ -z $v ]]; then cmd+=(set-option -wu -t "$target" $k \;)
+    else cmd+=(set-option -w -t "$target" $k "$v" \;); fi
+  done
+  for k in ${(ok)gwant}; do
+    v=${gwant[$k]}
+    (( ${+cur[$k]} )) && [[ ${cur[$k]} == "$v" ]] && continue
+    [[ $v == *';' ]] && v="${v%;}\\;"
+    if [[ -z $v ]]; then cmd+=(set-option -gu $k \;)
+    else cmd+=(set-option -g $k "$v" \;); fi
+  done
+  cmd+=("${also[@]}")
+  want=() gwant=() also=()
+  [[ ${cmd[-1]-} == ';' ]] && cmd[-1]=()
+  (( $#cmd )) && tmux "${cmd[@]}" 2>/dev/null
+  return 0
+}
 
 # Строки ответа запроса — внизу панели (у Claude Code: варианты 1–4,
 # пустая строка, «Esc to cancel»); выше может мигать строка вызова.
@@ -168,32 +179,35 @@ bottom() {
 }
 pause() { zselect -t $1 2>/dev/null || true }   # сотые доли секунды
 
-# Клиент с фокусом (focus-events on) сейчас показывает окно ЦЕЛИ.
+# Клиент с фокусом (focus-events on) сейчас показывает окно ЦЕЛИ (его id
+# — из чтения опций).
 looking() {
-  local window
-  window=$(tmux display-message -p -t "$target" '#{window_id}' 2>/dev/null)
-  [[ -n $window ]] || return 1
+  [[ -n ${cur[window_id]-} ]] || return 1
   tmux list-clients -F '#{client_flags} #{window_id}' 2>/dev/null |
-    grep -q -E "(^|,)focused(,| ).* $window\$"
-}
-
-# busy с этого момента — если окно ещё не работало: время работы считается
-# с начала хода, а не с последнего вызова инструмента. Одной командой
-# tmux: условие смотрит прежнее состояние.
-busy_now() {
-  tmux set-option -w -F -t "$target" @attention_since "#{?#{==:#{@attention},busy},#{@attention_since},$EPOCHSECONDS}" \; \
-    set-option -w -t "$target" @attention busy 2>/dev/null
+    grep -q -E "(^|,)focused(,| ).* ${cur[window_id]}\$"
 }
 
 # Строка лимитов для status-right из глобальных опций: у каждого агента —
 # значок, 5 ч и неделя; цвет — от 70 % жёлтый, от 90 % красный; время
 # сброса — с 75 %. Окно, которое уже сбросилось, не показывается. Собирает
 # сам tmux (set-option -F): в готовой строке % — просто знак, а не strftime
-# статус-бара.
+# статус-бара. Собирается заново, только когда меняется её ключ: значения,
+# сбросы и какие окна видны сейчас (сбросившееся — нет); иначе ни записи,
+# ни перерисовки. Значения — уже с новыми (gwant), сборка — в той же
+# записи после них (also): set-option -F видит новые.
 limits() {
   local now=$EPOCHSECONDS grey='#6c7086'
-  local part out= alert=
+  local part out= alert= key= v r
   local a used reset when icon
+  for a in claude codex; do
+    for when in 5h 7d; do
+      v=${gwant[@limit_${a}_$when]-${cur[@limit_${a}_$when]-}}
+      r=${gwant[@limit_${a}_${when}_reset]-${cur[@limit_${a}_${when}_reset]-}}
+      key+="$a$when=$v@$r"
+      if [[ -n $v ]] && { [[ $r != <-> ]] || (( r > now - 1 )) }; then key+='+ '; else key+='- '; fi
+    done
+  done
+  [[ $key == "${cur[@agent_limits_key]-}" ]] && return 0
   for a in claude codex; do
     part=
     for when in 5h 7d; do
@@ -211,7 +225,8 @@ limits() {
     out+="#{?#{||:#{@limit_${a}_5h},#{@limit_${a}_7d}},$icon$part#[default] ,}"
     alert+="#{?#{||:#{e|>=:#{?@limit_${a}_5h,#{@limit_${a}_5h},0},90},#{e|>=:#{?@limit_${a}_7d,#{@limit_${a}_7d},0},90}},$icon$part#[default] ,}"
   done
-  tmux set-option -g -F @agent_limits "$out" \; set-option -g -F @agent_limits_alert "$alert" 2>/dev/null
+  also+=(set-option -g -F @agent_limits "$out" \; set-option -g -F @agent_limits_alert "$alert" \;
+    set-option -g @agent_limits_key "$key" \;)
 }
 
 # Всё ниже — один блок с exit внутри: zsh читает скрипт по ходу работы, и
@@ -220,74 +235,96 @@ limits() {
 # разбирается целиком до запуска — дальше файл не читается.
 {
 case $command in
-  done)
+  wait|ask|done|busy|turn|fail|start)
     [[ -n $target ]] || exit 0
-    tmux set-option -wu -t "$target" @agent_tool 2>/dev/null
-    if looking; then
-      tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
-    else
-      tmux set-option -w -t "$target" @attention done \; \
-        set-option -w -t "$target" @attention_since $EPOCHSECONDS 2>/dev/null || exit 0
+    read_opts window_id $win_keys $limit_keys
+    win=${cur[window_id]}
+    [[ -n $win ]] || exit 0   # панели нет
+    [[ -n $agent ]] && want[@agent]=$agent
+    # JSON хука: журнал, модель и — по событию — что ждёт ответа
+    # (инструмент и его главный аргумент: команда, имя файла, адрес,
+    # шаблон; или текст вопроса), последний ответ, ошибка, заголовок
+    # сессии. Пробелы и переводы строк сжаты; обрезает дерево.
+    what= model= title= last= error= details=
+    if (( input )); then
+      fields=("${(@f)$(jq -r "$jq_short"'
+        (.transcript_path // ""),
+        (if .tool_name then
+           .tool_name + ((.tool_input // {})
+             | (.command // (.file_path | if . then split("/") | last else null end)
+                // .url // .pattern // .query // .path // .description)
+             | if . == null then "" else ": " + clip end)
+         elif .message then .message | clip
+         else "" end),
+        (.model | if type == "object" then .id else . end // "" | if . == "" then "" else short end),
+        (.session_title // "" | clip),
+        (.last_assistant_message // "" | clip),
+        (.error // "" | tostring),
+        (.error_details // "" | clip)' 2>/dev/null)}")
+      transcript=${fields[1]-} what=${fields[2]-} model=${fields[3]-} title=${fields[4]-}
+      last=${fields[5]-} error=${fields[6]-} details=${fields[7]-}
+      # Токены — в фоне сервера tmux, как наблюдатель ask. run-shell
+      # раскрывает форматы (#{…}) в команде: # в пути удваивается.
+      if [[ -n $transcript ]]; then
+        also+=(run-shell -b "${(q)0:A} tokens -t ${(q)target} ${${(q)transcript}//\#/##}" \;)
+      fi
+      [[ -n $model ]] && want[@agent_model]=$model
+      case $command in
+        wait|ask) want[@attention_what]=$(hashes $what) ;;
+        busy) [[ -n $what ]] && want[@agent_tool]=$(hashes $what) ;;
+        done) [[ -n $last ]] && want[@agent_last]=$(hashes $last) ;;
+        start) [[ -n $title ]] && want[@agent_title]=$(hashes $title) ;;
+      esac
     fi
-    tmux refresh-client -S 2>/dev/null || true
-    ;;
-  fail)
-    [[ -n $target ]] || exit 0
-    # Причина коротко; у лимита — когда он сбросится (из строки состояния
-    # Claude: окно, израсходованное больше).
-    case $error in
-      rate_limit)
-        reason=лимит
-        limit_values=(${(f)"$(tmux display-message -p -t "$target" $'#{@limit_claude_5h}\n#{@limit_claude_5h_reset}\n#{@limit_claude_7d}\n#{@limit_claude_7d_reset}' 2>/dev/null)"})
-        if (( ${limit_values[3]:-0} > ${limit_values[1]:-0} )) && [[ ${limit_values[4]-} == <-> ]]; then
-          reason+=" до $(strftime '%a %H:%M' $limit_values[4])"
-        elif [[ ${limit_values[2]-} == <-> ]]; then
-          reason+=" до $(strftime '%H:%M' $limit_values[2])"
-        fi ;;
-      overloaded) reason='перегрузка API' ;;
-      server_error) reason='ошибка сервера API' ;;
-      authentication_failed|oauth_org_not_allowed|verification_required) reason='нужен вход' ;;
-      billing_error|account_on_hold) reason='оплата' ;;
-      max_output_tokens) reason='ответ длиннее предела' ;;
-      *) reason=${details:-${error:-ошибка API}} ;;
-    esac
-    tmux set-option -wu -t "$target" @agent_tool \; \
-      set-option -w -t "$target" @attention fail \; \
-      set-option -w -t "$target" @attention_since $EPOCHSECONDS \; \
-      set-option -w -t "$target" @attention_what "$(hashes ${reason[1,40]})" 2>/dev/null || exit 0
-    tmux refresh-client -S 2>/dev/null || true
-    ;;
-  wait|busy|turn)
-    [[ -n $target ]] || exit 0
     case $command in
-      wait) tmux set-option -w -t "$target" @attention wait \; \
-              set-option -w -t "$target" @attention_since $EPOCHSECONDS 2>/dev/null || exit 0 ;;
-      busy) busy_now || exit 0 ;;
-      turn) tmux set-option -w -t "$target" @attention busy \; \
-              set-option -w -t "$target" @attention_since $EPOCHSECONDS \; \
-              set-option -wu -t "$target" @agent_subs \; \
-              set-option -wu -t "$target" @agent_tool 2>/dev/null || exit 0 ;;
+      wait) want[@attention]=wait want[@attention_since]=$EPOCHSECONDS ;;
+      ask)
+        # Наблюдатель живёт в сервере tmux, а не в процессе хука: агент
+        # ждёт конца хука и может убить его потомков. Номер запроса — одни
+        # цифры: он попадает в формат tmux.
+        id=${EPOCHREALTIME//[^0-9]/}
+        want[@attention]=wait want[@attention_since]=$EPOCHSECONDS want[@attention_ask]=$id
+        also+=(run-shell -b "${(q)0:A} watch -t ${(q)target} $id" \;) ;;
+      busy)
+        # busy с этого момента — если окно ещё не работало: время работы
+        # считается с начала хода, а не с последнего вызова инструмента.
+        # Условие — внутри tmux, в той же команде: смотрит прежнее
+        # состояние; уже работающее окно не пишется вовсе.
+        also+=(if-shell -F -t "$target" '#{!=:#{@attention},busy}'
+          "set-option -w -t $win @attention busy ; set-option -w -t $win @attention_since $EPOCHSECONDS" \;) ;;
+      turn) want[@attention]=busy want[@attention_since]=$EPOCHSECONDS want[@agent_subs]= want[@agent_tool]= ;;
+      done)
+        want[@agent_tool]=
+        if looking; then want[@attention]=
+        else want[@attention]=done want[@attention_since]=$EPOCHSECONDS; fi ;;
+      fail)
+        # Причина коротко; у лимита — когда он сбросится (из строки
+        # состояния Claude: окно, израсходованное больше).
+        case $error in
+          rate_limit)
+            reason=лимит
+            if (( ${cur[@limit_claude_7d]:-0} > ${cur[@limit_claude_5h]:-0} )) && [[ ${cur[@limit_claude_7d_reset]} == <-> ]]; then
+              reason+=" до $(strftime '%a %H:%M' ${cur[@limit_claude_7d_reset]})"
+            elif [[ ${cur[@limit_claude_5h_reset]} == <-> ]]; then
+              reason+=" до $(strftime '%H:%M' ${cur[@limit_claude_5h_reset]})"
+            fi ;;
+          overloaded) reason='перегрузка API' ;;
+          server_error) reason='ошибка сервера API' ;;
+          authentication_failed|oauth_org_not_allowed|verification_required) reason='нужен вход' ;;
+          billing_error|account_on_hold) reason='оплата' ;;
+          max_output_tokens) reason='ответ длиннее предела' ;;
+          *) reason=${details:-${error:-ошибка API}} ;;
+        esac
+        want[@agent_tool]= want[@attention]=fail want[@attention_since]=$EPOCHSECONDS
+        want[@attention_what]=$(hashes ${reason[1,40]}) ;;
+      start) want[@attention]= ;;
     esac
-    # The status bar at once, not at the next status-interval; no client
-    # attached (tests, a detached server) is not an error.
-    tmux refresh-client -S 2>/dev/null || true
-    ;;
-  ask)
-    [[ -n $target ]] || exit 0
-    id=$EPOCHREALTIME
-    tmux set-option -w -t "$target" @attention wait \; \
-      set-option -w -t "$target" @attention_since $EPOCHSECONDS \; \
-      set-option -w -t "$target" @attention_ask $id 2>/dev/null || exit 0
-    tmux refresh-client -S 2>/dev/null || true
-    # Наблюдатель живёт в сервере tmux, а не в процессе хука: агент ждёт
-    # конца хука и может убить его потомков.
-    tmux run-shell -b "${(q)0:A} watch -t ${(q)target} ${(q)id}" 2>/dev/null || true
+    write
     ;;
   watch)
     [[ -n $target && -n $id ]] || exit 2
     asked() {
-      [[ $(tmux show-options -wv -t "$target" @attention 2>/dev/null) == wait &&
-         $(tmux show-options -wv -t "$target" @attention_ask 2>/dev/null) == $id ]]
+      [[ $(tmux display-message -p -t "$target" '#{@attention}|#{@attention_ask}' 2>/dev/null) == "wait|$id" ]]
     }
     # Запрос рисуется уже после хука: снимок — когда низ панели устоялся.
     was= now=
@@ -304,36 +341,32 @@ case $command in
       # Пустой низ — тоже перемена: экран очищают перед новым выводом.
       now=$(bottom) || exit 0
       if [[ $now != $was ]]; then
-        asked && busy_now
-        tmux refresh-client -S 2>/dev/null || true
+        # Ответ дан: busy, если окно всё ещё ждёт этого запроса, —
+        # условие внутри tmux, одной командой.
+        tmux if-shell -F -t "$target" "#{&&:#{==:#{@attention},wait},#{==:#{@attention_ask},$id}}" \
+          "set-option -w -t '$target' @attention busy ; set-option -w -t '$target' @attention_since $EPOCHSECONDS" 2>/dev/null
         exit 0
       fi
     done
     ;;
-  start)
-    [[ -n $target ]] || exit 0
-    tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
-    tmux refresh-client -S 2>/dev/null || true
-    ;;
   clear)
     [[ -n $target ]] || exit 0
-    tmux set-option -wu -t "$target" @attention 2>/dev/null || exit 0
-    for option in @agent_tokens @agent @attention_since @attention_what @attention_ask @agent_subs \
-        @agent_model @agent_effort @agent_tool @agent_last @agent_title; do
-      tmux set-option -wu -t "$target" $option 2>/dev/null
-    done
-    tmux refresh-client -S 2>/dev/null || true
+    read_opts $win_keys
+    for option in $win_keys; do want[$option]=; done
+    write
     ;;
   sub)
     [[ -n $target ]] || exit 0
     # Счёт — форматом внутри сервера: параллельные субагенты стартуют
     # хуками одновременно, чтение и запись из скрипта потеряли бы шаги.
+    # Ниже нуля не уходит, и пустой счётчик не пишется.
     case $arg in
       start) tmux set-option -w -F -t "$target" @agent_subs '#{e|+:#{?@agent_subs,#{@agent_subs},0},1}' 2>/dev/null ;;
-      stop)  tmux set-option -w -F -t "$target" @agent_subs '#{?#{e|>:#{?@agent_subs,#{@agent_subs},0},1},#{e|-:#{@agent_subs},1},}' 2>/dev/null ;;
+      stop)  tmux if-shell -F -t "$target" '#{@agent_subs}' \
+               "set-option -w -F -t '$target' @agent_subs '#{?#{e|>:#{@agent_subs},1},#{e|-:#{@agent_subs},1},}'" 2>/dev/null ;;
       *) print -u2 -r -- "attention: sub start|stop"; exit 2 ;;
     esac
-    tmux refresh-client -S 2>/dev/null || true
+    true   # окна нет — не ошибка хука
     ;;
   tokens)
     [[ -n $target && -r $arg ]] || exit 0
@@ -350,11 +383,21 @@ case $command in
     # снимке нет, остаётся из прежнего.
     # Хвоста журнала хватает; строка, обрезанная хвостом, не разберётся и
     # пропустится. Ответ попадает в журнал уже после хука (у Claude Stop —
-    # через ~секунду): счёт сразу, через 1 и через 3 с.
-    had_agent=$(tmux show-options -wv -t "$target" @agent 2>/dev/null)
+    # через ~секунду): счёт сразу, через 1 и через 3 с — и только если
+    # журнал с прошлого счёта вырос.
+    # Счётчик один на окно: хуки приходят десятками за ход, и у каждого
+    # свой счёт наслаивал бы проходы по журналу. Пришедший во время счёта
+    # только оставляет просьбу — агента окна в этот момент и путь журнала;
+    # счётчик берёт её и начинает отсчёт заново. Замок (flock) снимается
+    # сам, если счётчик убит.
+    zmodload zsh/system
+    zmodload -F zsh/stat b:zstat
+    zmodload -F zsh/files b:zf_mv
+    read_opts window_id @agent
+    [[ ${cur[window_id]} == @<-> ]] || exit 0
     count() {
       local n label tenths
-      local -a v cmd
+      local -a v
       v=("${(@f)$(tail -c 2000000 -- "$arg" | grep -E '"usage"|"token_count"|"ai-title"|"turn_context"' | jq -n -R -r "$jq_short"'
             def epoch: if type == "number" then (if . > 100000000000 then . / 1000 else . end | floor)
               elif type == "string" then (try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null)
@@ -380,38 +423,71 @@ case $command in
               ((.l5 // ["", ""])[]), ((.l7 // ["", ""])[])' 2>/dev/null)}")
       n=${v[1]-}
       [[ $n == <-> ]] || return 0
+      read_opts @agent @agent_tokens @agent_model @agent_effort @agent_title $limit_keys
       # Агент закрыт (clear снял @agent), пока шёл повторный счёт: окну
       # больше нечего показывать.
-      [[ -n $had_agent && -z $(tmux show-options -wv -t "$target" @agent 2>/dev/null) ]] && return 0
+      [[ -n $had_agent && -z ${cur[@agent]} ]] && return 0
       if (( n < 1000 )); then label=$n
       elif (( n < 999500 )); then label=$(( (n + 500) / 1000 ))k
       else tenths=$(( (n + 50000) / 100000 )); label=$(( tenths / 10 )).$(( tenths % 10 ))M
       fi
-      cmd=(set-option -w -t "$target" @agent_tokens $label)
-      [[ -n ${v[2]-} ]] && cmd+=(\; set-option -w -t "$target" @agent_model "$v[2]")
-      [[ -n ${v[3]-} ]] && cmd+=(\; set-option -w -t "$target" @agent_effort "$v[3]")
-      [[ -n ${v[4]-} ]] && cmd+=(\; set-option -w -t "$target" @agent_title "$(hashes $v[4])")
+      want[@agent_tokens]=$label
+      [[ -n ${v[2]-} ]] && want[@agent_model]=$v[2]
+      [[ -n ${v[3]-} ]] && want[@agent_effort]=$v[3]
+      [[ -n ${v[4]-} ]] && want[@agent_title]=$(hashes $v[4])
       # Лимиты Codex (5 часов, неделя) — общие на аккаунт.
-      if [[ ${v[5]-} == <-> ]]; then
-        cmd+=(\; set-option -g @limit_codex_5h $v[5] \; set-option -g @limit_codex_5h_reset "${v[6]-}")
-      fi
-      if [[ ${v[7]-} == <-> ]]; then
-        cmd+=(\; set-option -g @limit_codex_7d $v[7] \; set-option -g @limit_codex_7d_reset "${v[8]-}")
-      fi
-      tmux "${cmd[@]}" 2>/dev/null
-      if [[ ${v[5]-} == <-> || ${v[7]-} == <-> ]]; then limits; fi
+      if [[ ${v[5]-} == <-> ]]; then gwant[@limit_codex_5h]=$v[5] gwant[@limit_codex_5h_reset]=${v[6]-}; fi
+      if [[ ${v[7]-} == <-> ]]; then gwant[@limit_codex_7d]=$v[7] gwant[@limit_codex_7d_reset]=${v[8]-}; fi
+      limits
+      write
       return 0
     }
-    count
-    pause 100; count
-    pause 200; count
+    # Просьбы, пока они приходят: каждая — счёт сразу, через 1 и через 3 с.
+    counter() {
+      local -a request size at=(0 1 3)
+      local t0=0 i=0 last= file=
+      while :; do
+        # Просьба забирается переименованием: новая, пришедшая в этот
+        # момент, не теряется — она ляжет на место взятой.
+        if zf_mv -f $lock.again $lock.taken 2>/dev/null; then
+          request=("${(@f)$(<$lock.taken)}")
+          had_agent=${request[1]-}
+          [[ ${request[2]-} == "$file" ]] || last=
+          file=${request[2]-} arg=${request[2]-}
+          t0=$EPOCHREALTIME i=1
+        fi
+        (( i )) || return 0
+        if (( EPOCHREALTIME - t0 >= at[i] )); then
+          if [[ -r $arg ]] && zstat -A size +size -- $arg 2>/dev/null && [[ $size[1] != $last ]]; then
+            last=$size[1]
+            count
+          fi
+          (( i = i < $#at ? i + 1 : 0 ))
+          (( i )) || continue   # отсчёт кончился: ещё раз — нет ли просьбы
+        fi
+        pause 10
+      done
+    }
+    # Замок — на сервер tmux (сокет) и окно.
+    lock=${TMPDIR:-/tmp}/dotfiles-attention-$UID
+    mkdir -p -m 700 $lock 2>/dev/null
+    lock+=/${${TMUX%%,*}//[^A-Za-z0-9]/_}-${cur[window_id]#@}
+    # Просьба кладётся целиком (через переименование): счётчик не прочтёт
+    # её недописанной.
+    print -r -- "${cur[@agent]}"$'\n'"$arg" >| $lock.again.$$ 2>/dev/null &&
+      zf_mv -f $lock.again.$$ $lock.again 2>/dev/null || exit 0
+    : >> $lock.lock 2>/dev/null || exit 0
+    while [[ -e $lock.again ]] && zsystem flock -t 0 -f held $lock.lock 2>/dev/null; do
+      counter
+      zsystem flock -u $held
+    done
     ;;
   line)
     # Строка состояния Claude Code: вызывается при каждом обновлении
-    # разговора (не чаще раза в 300 мс), поэтому одна jq и одна команда
-    # tmux. Сама строка пустая.
+    # разговора (не чаще раза в 300 мс), поэтому одна jq, одно чтение и
+    # запись — только если что-то изменилось. Сама строка пустая.
     [[ -n $target ]] || exit 0
-    typeset -a v cmd
+    typeset -a v
     v=("${(@f)$(jq -r "$jq_short"'
         def epoch: if type == "number" then (if . > 100000000000 then . / 1000 else . end | floor)
           elif type == "string" then (try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null)
@@ -419,23 +495,21 @@ case $command in
         def window($w): if $w == null or $w.used_percentage == null then ["", ""] else [($w.used_percentage | round), ($w.resets_at // null | epoch // "")] end;
         (.model.id // "" | if . == "" then "" else short end), (.effort.level // "" | tostring),
         (window(.rate_limits.five_hour)[]), (window(.rate_limits.seven_day)[])' 2>/dev/null)}")
-    cmd=(set-option -w -t "$target" @agent claude)
-    [[ -n ${v[1]-} ]] && cmd+=(\; set-option -w -t "$target" @agent_model "$v[1]")
-    [[ -n ${v[2]-} ]] && cmd+=(\; set-option -w -t "$target" @agent_effort "$v[2]")
-    if [[ ${v[3]-} == <-> ]]; then
-      cmd+=(\; set-option -g @limit_claude_5h $v[3] \; set-option -g @limit_claude_5h_reset "${v[4]-}")
-    fi
-    if [[ ${v[5]-} == <-> ]]; then
-      cmd+=(\; set-option -g @limit_claude_7d $v[5] \; set-option -g @limit_claude_7d_reset "${v[6]-}")
-    fi
-    tmux "${cmd[@]}" 2>/dev/null
-    [[ ${v[3]-} == <-> || ${v[5]-} == <-> ]] && limits
+    read_opts window_id $win_keys $limit_keys
+    [[ -n ${cur[window_id]} ]] || exit 0
+    want[@agent]=claude
+    [[ -n ${v[1]-} ]] && want[@agent_model]=$v[1]
+    [[ -n ${v[2]-} ]] && want[@agent_effort]=$v[2]
+    if [[ ${v[3]-} == <-> ]]; then gwant[@limit_claude_5h]=$v[3] gwant[@limit_claude_5h_reset]=${v[4]-}; fi
+    if [[ ${v[5]-} == <-> ]]; then gwant[@limit_claude_7d]=$v[5] gwant[@limit_claude_7d_reset]=${v[6]-}; fi
+    limits
+    write
     exit 0
     ;;
   seen)
     [[ -n $target ]] || exit 0
     if [[ $(tmux show-options -wv -t "$target" @attention 2>/dev/null) == (done|fail) ]]; then
-      tmux set-option -wu -t "$target" @attention 2>/dev/null
+      tmux set-option -wu -t "$target" @attention 2>/dev/null || true
     fi
     ;;
   status)
@@ -459,11 +533,12 @@ case $command in
         done
       done
     fi
-    # Лимит, чьё окно уже сбросилось, — со строки долой (её собирает tmux по
+    # Строка лимитов — заново, только если сменился её ключ; здесь — чаще
+    # всего потому, что окно лимита сбросилось (строку собирает tmux по
     # времени сборки).
-    if [[ -n $(tmux show-options -gv @agent_limits 2>/dev/null) ]]; then limits; fi
-    waiting=$(tmux list-windows -a -F '#{@attention}' 2>/dev/null | grep -c '^wait$')
-    if (( waiting > 0 )); then print -r -- "#[fg=#1e1e2e,bg=#f9e2af,bold] ? $waiting #[default] "; fi
+    read_opts $limit_keys
+    limits
+    write
     ;;
   list)
     tmux list-windows -a -F $'#{session_name}\t#{window_name}\t#{@attention}' 2>/dev/null | awk -F'\t' '$3 != ""'

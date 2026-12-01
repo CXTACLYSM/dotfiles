@@ -1,0 +1,27 @@
+#!/bin/zsh
+# Правая часть статус-бара — то, чему нужен процесс, одним заданием #()
+# раз в status-interval: git каталога активной панели (git-status.sh) и
+# плашки дедлайнов (deadline.sh), между ними — проблема окружения проекта.
+# Её текст — формат @dev_warn сессии: вывод задания tmux раскрывает как
+# формат при каждой отрисовке, и плашка меняется сразу с опцией (её пишет
+# dev -c). Заодно — периодическая часть attention (attention status: ⋯
+# гаснет после Esc в Claude, сбросившийся лимит уходит из строки).
+#
+#   status-right [КАТАЛОГ]
+#
+# Задание одно, а не по одному на сегмент: каждое по завершении
+# перерисовывает строку статуса, а открытое дерево prefix s tmux при этом
+# собирает заново. Счётчик ждущих агентов и плашка view — форматы
+# tmux.conf (@status_waiting, @status_view), без процесса. tmux берёт
+# последнюю строку вывода задания — части склеиваются в одну.
+
+emulate -L zsh
+path=(/opt/homebrew/bin /usr/local/bin $path)   # #() — в окружении сервера tmux
+typeset -U path
+
+dir=${0:A:h}
+$dir/attention status >/dev/null 2>&1
+out=$($dir/git-status.sh "$@" 2>/dev/null)
+out+='#{?#{@dev_warn},#[fg=#1e1e2e#,bg=#f9e2af] ⚠ #{=50:@dev_warn} #[default] ,}'
+out+=$($dir/deadline.sh 2>/dev/null)
+print -r -- ${out//$'\n'/}
