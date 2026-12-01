@@ -10,7 +10,7 @@
 #
 # tmux зовёт скрипт каждые status-interval (2 с); ответ по каталогу
 # кэшируется на GIT_STATUS_TTL секунд (5) в $TMPDIR, чтобы git не дёргался
-# постоянно. Изменения проверяются `git diff --quiet`: без обхода
+# постоянно, — только в своём каталоге (см. ниже). Изменения проверяются `git diff --quiet`: без обхода
 # неотслеживаемых файлов это быстро и в больших репозиториях.
 
 emulate -L zsh
@@ -24,6 +24,13 @@ dir=${1:-$PWD}
 
 ttl=${GIT_STATUS_TTL:-5}
 cache_dir=${TMPDIR:-/tmp}/dev-git-status-$UID
+# Кеш — только в своём каталоге: без TMPDIR это общий /tmp, где каталог с
+# таким именем мог заранее создать другой пользователь (или ссылку на
+# чужой). Не свой — без кеша: ответ тот же, только git зовётся каждый раз.
+if (( ttl > 0 )); then
+  mkdir -p -m 700 $cache_dir 2>/dev/null
+  [[ -d $cache_dir && ! -L $cache_dir && -O $cache_dir ]] || ttl=0
+fi
 key=${dir//[^A-Za-z0-9_.-]/_}
 (( ${#key} > 200 )) && key=${key[-200,-1]}
 cache=$cache_dir/$key.$plain
@@ -69,7 +76,6 @@ if [[ $(git -C $dir rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; the
 fi
 
 if (( ttl > 0 )); then
-  mkdir -p $cache_dir 2>/dev/null &&
-    print -rn -- $out > $cache.$$ 2>/dev/null && mv -f $cache.$$ $cache 2>/dev/null
+  print -rn -- $out > $cache.$$ 2>/dev/null && mv -f $cache.$$ $cache 2>/dev/null
 fi
 print -rn -- $out

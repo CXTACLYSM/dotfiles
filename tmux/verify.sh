@@ -211,6 +211,14 @@ echo '// late' >> "$repo/main.go"
 same "cached answer"    "$("$status" --plain "$repo")" "main ↓1"
 same "fresh answer"     "$(GIT_STATUS_TTL=0 "$status" --plain "$repo")" "main* ↓1"
 [[ -n "$(ls "$TMPDIR"/dev-git-status-*/ 2>/dev/null)" ]] || { echo "no cache files" >&2; exit 1; }
+# The cache lives only in a directory of our own: with no TMPDIR it is the
+# shared /tmp, where another user could have made the directory first, or
+# a link to a foreign one. Not ours: no cache, the same answer.
+same "the own directory of the cache: for its owner only" "$(stat -f %Lp "$TMPDIR/dev-git-status-$UID")" "700"
+mkdir -p "$work/shared" "$work/foreign"
+ln -s "$work/foreign" "$work/shared/dev-git-status-$UID"
+same "a foreign directory of the cache: the answer all the same" "$(TMPDIR="$work/shared" "$status" --plain "$repo")" "main* ↓1"
+same "a foreign directory of the cache: nothing written into it" "$(ls -A "$work/foreign")" ""
 echo "GIT_STATUS_OK"
 
 step "git viewer (prefix G)"
@@ -656,6 +664,12 @@ TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/big.jsonl"
 same "tokens over a million" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "1.2M"
 TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/missing.jsonl"
 same "no transcript: the old count stays" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "1.2M"
+# The locks of the counters too live only in a directory of our own (as
+# the cache of git): not ours — the count runs alone, with no file there.
+ln -s "$work/foreign" "$work/shared/dotfiles-attention-$UID"
+TMPDIR="$work/shared" TMUX="$asock,0,0" "$attention" tokens -t shop:editor "$work/small.jsonl"
+same "a foreign directory of locks: counted all the same" "$(tmux -L "$socket" show -wv -t shop:editor @agent_tokens)" "950"
+same "a foreign directory of locks: nothing written into it" "$(ls -A "$work/foreign")" ""
 # tokens runs in the background of tmux (run-shell -b): any status but 0
 # tmux shows the user as "… returned 1". A journal of Claude has no limits
 # of the plan — that once ended the count with 1.

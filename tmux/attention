@@ -462,9 +462,15 @@ case $command in
       local t0=0 i=0 last= file=
       while :; do
         # Просьба забирается переименованием: новая, пришедшая в этот
-        # момент, не теряется — она ляжет на место взятой.
-        if zf_mv -f $lock.again $lock.taken 2>/dev/null; then
+        # момент, не теряется — она ляжет на место взятой. Без замка —
+        # одна, своя (pending).
+        request=()
+        if [[ -n $pending ]]; then
+          request=("${(@f)pending}") pending=
+        elif [[ -n $lock ]] && zf_mv -f $lock.again $lock.taken 2>/dev/null; then
           request=("${(@f)$(<$lock.taken)}")
+        fi
+        if (( $#request )); then
           had_agent=${request[1]-}
           [[ ${request[2]-} == "$file" ]] || last=
           file=${request[2]-} arg=${request[2]-}
@@ -482,9 +488,18 @@ case $command in
         pause 10
       done
     }
-    # Замок — на сервер tmux (сокет) и окно.
+    # Замок — на сервер tmux (сокет) и окно, в своём каталоге: без TMPDIR
+    # это общий /tmp, где каталог с таким именем мог заранее создать другой
+    # пользователь (или ссылку на чужой). Не свой — без замка и без файлов:
+    # этот процесс считает сам, как до общего счётчика.
     lock=${TMPDIR:-/tmp}/dotfiles-attention-$UID
     mkdir -p -m 700 $lock 2>/dev/null
+    if [[ ! -d $lock || -L $lock || ! -O $lock ]]; then
+      lock= pending="${cur[@agent]}"$'\n'"$arg"
+      counter
+      exit 0
+    fi
+    pending=
     lock+=/${${TMUX%%,*}//[^A-Za-z0-9]/_}-${cur[window_id]#@}
     # Просьба кладётся целиком (через переименование): счётчик не прочтёт
     # её недописанной.
