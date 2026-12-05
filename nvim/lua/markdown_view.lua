@@ -258,6 +258,13 @@ function M.setup()
     tables.render = function(parsed, indent, max_width, _, buf_dir)
         return M.close_table(indent, render(M.fit_columns(parsed, indent, max_width), indent, max_width, true, buf_dir))
     end
+    -- Code on the page is shown whole (M.whole_code); every build of a page
+    -- goes through build_content, the first one and each rebuild.
+    local preview = require("md-render.preview")
+    local build = preview.build_content
+    preview.build_content = function(source_lines, opts)
+        return M.whole_code(build(source_lines, opts))
+    end
 
     -- Wrap only at a space: a path (internal/payment/client.go) or a word
     -- with a hyphen (HTTP-клиент) is not split at its / or -. 'breakat' is
@@ -272,7 +279,11 @@ function M.setup()
         callback = function(event)
             local win = vim.api.nvim_get_current_win()
             if vim.api.nvim_win_get_buf(win) == event.buf then
-                M.reading_window(win)
+                if vim.b[event.buf].md_render then
+                    M.page_window(win)
+                else
+                    M.reading_window(win)
+                end
             end
         end,
     })
@@ -293,6 +304,55 @@ function M.reading_window(win)
         return
     end
     for name, value in pairs({ linebreak = true, breakindent = true, breakindentopt = "list:-1" }) do
+        vim.api.nvim_set_option_value(name, value, { win = win, scope = "local" })
+    end
+end
+
+-- md-render cuts a code line wider than the page at "…": the code was not
+-- seen whole, and Enter on the block, which shows it whole, turns wrapping
+-- off in the window, so the rest ran off its right edge. The page keeps
+-- code whole instead: a cut line is put back from the block's own source
+-- lines (md-render keeps them to colour the code, at the same columns), the
+-- "…" and its underline go, and a code block is no longer expandable. The
+-- window wraps such a line (M.page_window); prose keeps the width of the
+-- page, so only code longer than the window wraps.
+function M.whole_code(content)
+    local whole = {}
+    local blocks = {}
+    for _, block in ipairs(content.code_blocks or {}) do
+        blocks[block.start_line] = true
+        for i, text in ipairs(block.source_lines or {}) do
+            local row = block.start_line + i - 1
+            local line = content.lines[row + 1]
+            local full = line and line:sub(1, block.prefix_len or 0) .. text
+            if line and line ~= full and line:sub(-#"…") == "…" then
+                content.lines[row + 1] = full
+                whole[row] = true
+            end
+        end
+    end
+    for _, info in ipairs(content.highlights or {}) do
+        if whole[info.line] then
+            info.groups = vim.tbl_filter(function(group)
+                return group.hl ~= "Underlined"
+            end, info.groups)
+        end
+    end
+    content.expandable_regions = vim.tbl_filter(function(region)
+        return not blocks[region.start_line]
+    end, content.expandable_regions or {})
+    return content
+end
+
+-- The window of a page wraps a code line longer than it between words, the
+-- rest under the line's own indentation after ↪. Values for the page only
+-- (scope = "local"), as with the rest of its look.
+function M.page_window(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    if not vim.b[buf].md_render or vim.api.nvim_win_get_config(win).relative ~= "" then
+        return
+    end
+    for name, value in pairs({ wrap = true, linebreak = true, breakindent = true, breakindentopt = "shift:2", showbreak = "↪ " }) do
         vim.api.nvim_set_option_value(name, value, { win = win, scope = "local" })
     end
 end
@@ -366,6 +426,7 @@ function M.page()
     local win = vim.api.nvim_get_current_win()
     require("md-render.preview").toggle()
     M.keep_window_defaults(win)
+    M.page_window(win)
     local buf = vim.api.nvim_get_current_buf()
     if vim.b[buf].md_render and not vim.b[buf].markdown_page_keys then
         vim.b[buf].markdown_page_keys = true

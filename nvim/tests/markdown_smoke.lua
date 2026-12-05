@@ -352,6 +352,51 @@ do
 end
 print("MARKDOWN_READING_OK")
 
+-- Code on the page is shown whole: md-render cut a line wider than the page
+-- at "…" (and Enter on the block turned wrapping off, so the rest ran off
+-- the right edge). The line is whole and coloured to its end; the window
+-- of the page wraps it under its indentation after ↪, locally.
+do
+    local long = "\treturn nil, status.Errorf(codes.InvalidArgument, \"validate place order request for customer %s: %v\", "
+        .. "req.GetCustomerId(), err) // " .. string.rep("tail ", 12)
+    local doc = vim.fn.tempname() .. ".md"
+    vim.fn.writefile({ "# Code", "", "```go", "func f() error {", long, "}", "```", "" }, doc)
+    vim.api.nvim_set_current_win(page_win)
+    vim.cmd.edit(doc)
+    local doc_buf = vim.api.nvim_get_current_buf()
+    view.page()
+    local code_page = vim.api.nvim_get_current_buf()
+    assert(vim.b[code_page].md_render, "the code page is open")
+    local page_lines = vim.api.nvim_buf_get_lines(code_page, 0, -1, false)
+    local row
+    for i, line in ipairs(page_lines) do
+        if line:find("status.Errorf", 1, true) then
+            row = i
+        end
+    end
+    assert(row and page_lines[row]:sub(-#long) == long and not page_lines[row]:find("…", 1, true),
+        "the long code line is whole on the page, not cut at …: " .. vim.inspect(row and page_lines[row]))
+    local coloured_end = 0
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(code_page, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+        if type(mark[4].hl_group) == "string" and mark[4].hl_group:find("%.go$") then
+            coloured_end = math.max(coloured_end, mark[4].end_col or 0)
+        end
+    end
+    assert(coloured_end > vim.api.nvim_win_get_width(page_win),
+        string.format("the code is coloured past the old cut (to byte %d of %d)", coloured_end, #page_lines[row]))
+    local wo = vim.wo[page_win]
+    assert(wo.wrap and wo.linebreak and wo.breakindent and wo.showbreak == "↪ ",
+        "the page wraps a long code line under its indentation after ↪: " .. vim.inspect({ wo.wrap, wo.linebreak, wo.breakindent, wo.showbreak }))
+    assert(vim.api.nvim_get_option_value("showbreak", { win = page_win, scope = "global" }) == "",
+        "the ↪ is the page's own, not the window's default")
+    view.page()
+    assert(vim.api.nvim_get_current_buf() == doc_buf and vim.wo[page_win].showbreak == "", "the source has no ↪")
+    vim.cmd("silent! bwipeout! " .. doc_buf)
+    vim.fn.delete(doc)
+    vim.cmd.buffer(buf)
+end
+print("MARKDOWN_CODE_OK")
+
 -- The mermaid block: node draws it, the lines come as overlays over the
 -- source in box-drawing characters; the cursor inside reveals the source.
 local diagram_ns = assert(vim.api.nvim_get_namespaces().markdown_diagrams, "markdown_diagrams namespace")
