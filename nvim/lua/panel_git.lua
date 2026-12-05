@@ -25,7 +25,14 @@
 -- once a second does not wait for `git status` to end, and in a large
 -- repository one takes longer than that.
 --
+-- The letter of a change already in the index is dim and that of a change
+-- in the work tree bright, as gitsigns draws its staged signs: after
+-- git add the M of a file dims, and a file changed again after it shows a
+-- dim and a bright M. neo-tree draws both in the one group of their kind
+-- (M, A, D, R), so they looked alike.
+--
 --     require("panel_git").setup()
+--     neo-tree: filesystem.components.git_status = require("panel_git").git_status
 
 local M = {}
 
@@ -182,6 +189,53 @@ function M.watched()
     return root
 end
 
+-- The dim twin of a highlight group, <group>Staged: its colour mixed half
+-- way to black on a dark background (to white on a light one), as
+-- gitsigns makes its staged signs. Made once, again after :colorscheme.
+local staged = {}
+local function derive(group)
+    local hl = vim.api.nvim_get_hl(0, { name = group, link = false })
+    local fg = hl.fg
+    if fg then
+        local target = vim.o.background == "light" and 255 or 0
+        local function mix(shift)
+            local channel = math.floor(fg / 2 ^ shift) % 256
+            return math.floor(channel + (target - channel) * 0.5)
+        end
+        fg = mix(16) * 65536 + mix(8) * 256 + mix(0)
+    end
+    vim.api.nvim_set_hl(0, group .. "Staged", { fg = fg, bg = hl.bg, bold = hl.bold, italic = hl.italic })
+    staged[group] = group .. "Staged"
+end
+
+function M.staged_group(group)
+    if not staged[group] then
+        derive(group)
+    end
+    return staged[group]
+end
+
+-- neo-tree's git_status component with the letter of the index dimmed. A
+-- status is two letters, the index then the work tree ("M." staged, ".M"
+-- not, "MM" both), and neo-tree draws the index's first; untracked,
+-- ignored and conflicts stay as they are.
+function M.git_status(config, node, state)
+    local parts = require("neo-tree.sources.common.components").git_status(config, node, state)
+    if not parts[1] then
+        return parts
+    end
+    local status = require("neo-tree.git").find_existing_status_code(node.path, state.git_base_by_worktree)
+    if type(status) == "table" then
+        status = status[1]
+    end
+    local x, y = (status or ""):sub(1, 1), (status or ""):sub(2, 2)
+    local conflict = x == "U" or y == "U" or (x == y and (x == "A" or x == "D"))
+    if x ~= "" and x ~= "." and not conflict and parts[1].highlight then
+        parts[1].highlight = M.staged_group(parts[1].highlight)
+    end
+    return parts
+end
+
 function M.setup(opts)
     M.opts = vim.tbl_extend("force", M.opts, opts or {})
     timer = timer or vim.uv.new_timer()
@@ -197,6 +251,14 @@ function M.setup(opts)
         end,
     })
     vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = M.unwatch })
+    vim.api.nvim_create_autocmd("ColorScheme", {
+        group = group,
+        callback = function()
+            for name in pairs(staged) do
+                derive(name)
+            end
+        end,
+    })
     local ok, events = pcall(require, "neo-tree.events")
     if ok then
         local answer = { event = events.GIT_STATUS_CHANGED, id = "panel_git", handler = function()

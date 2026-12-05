@@ -408,6 +408,42 @@ do
         "a file changed in a closed folder: the panel still shows it as " .. letters("deep/inner/d.txt")
         .. " after 3 s, expected .M")
 
+    -- The letters as drawn: a change in the index dim (its group's
+    -- ...Staged twin), one in the work tree bright, both for MM.
+    local function drawn(name)
+        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            local buf = vim.api.nvim_win_get_buf(win)
+            if vim.bo[buf].filetype == "neo-tree" then
+                for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+                    if line:find(" " .. name, 1, true) then
+                        -- The highlights over a single letter (the name may
+                        -- take a git colour too), left to right.
+                        local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { row - 1, 0 }, { row - 1, -1 },
+                            { details = true })
+                        table.sort(marks, function(a, b) return a[3] < b[3] end)
+                        local groups = {}
+                        for _, mark in ipairs(marks) do
+                            local group, last = mark[4].hl_group, mark[4].end_col
+                            local text = last and line:sub(mark[3] + 1, last) or ""
+                            if type(group) == "string" and group:find("^NeoTreeGit") and text:match("^%S%s?$") then
+                                table.insert(groups, group)
+                            end
+                        end
+                        return table.concat(groups, " ")
+                    end
+                end
+            end
+        end
+        return "no line for " .. name
+    end
+    assert(vim.wait(2000, function() return drawn("c.txt") == "NeoTreeGitModifiedStaged" end, 20),
+        "c.txt staged (M.): the letter should be dim, NeoTreeGitModifiedStaged; drawn: " .. drawn("c.txt"))
+    vim.wait(1200)
+    run({ "sh", "-c", "printf 'z\\n' >> c.txt" })
+    assert(vim.wait(3000, function() return drawn("c.txt") == "NeoTreeGitModifiedStaged NeoTreeGitModified" end, 20),
+        "c.txt staged and changed again (MM): a dim and a bright M; status " .. letters("c.txt") .. ", drawn: "
+        .. drawn("c.txt"))
+
     vim.cmd("Neotree close")
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
         if vim.startswith(vim.api.nvim_buf_get_name(buf), root) then

@@ -290,6 +290,11 @@ require("neo-tree").setup({
         },
     },
     filesystem = {
+        -- The letter of a change already in the index is dim, as the staged
+        -- signs of gitsigns (lua/panel_git.lua).
+        components = {
+            git_status = require("panel_git").git_status,
+        },
         follow_current_file = {
             enabled = true,
             leave_dirs_open = true,

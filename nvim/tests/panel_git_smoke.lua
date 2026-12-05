@@ -36,6 +36,23 @@ for name, want in pairs({
     assert(panel_git.git_change(name) == want, string.format("git_change(%q) should be %s", name, want))
 end
 
+-- The letter of a change in the index is drawn in the dim twin of its
+-- group: the colour half way to black on a dark background, to white on a
+-- light one, as gitsigns makes its staged signs; again after :colorscheme.
+vim.o.background = "dark"
+vim.api.nvim_set_hl(0, "PanelGitProbe", { fg = 0xa6e3a1, bold = true })
+local dim = panel_git.staged_group("PanelGitProbe")
+local got = vim.api.nvim_get_hl(0, { name = dim })
+assert(dim == "PanelGitProbeStaged" and got.fg == 0x537150 and got.bold,
+    string.format("dark background: want PanelGitProbeStaged #537150 bold, got %s #%06x", dim, got.fg or 0))
+panel_git.setup({})
+vim.o.background = "light"
+vim.api.nvim_set_hl(0, "PanelGitProbe", { fg = 0x40a02b })
+vim.api.nvim_exec_autocmds("ColorScheme", {})
+got = vim.api.nvim_get_hl(0, { name = "PanelGitProbeStaged" })
+assert(got.fg == 0x9fcf95, string.format("after :colorscheme on a light background: want #9fcf95, got #%06x", got.fg or 0))
+vim.o.background = "dark"
+
 -- A repository, and a linked worktree of it (dev -b).
 local base = vim.fn.tempname()
 local repo, linked = base .. "/repo", base .. "/repo@task"
