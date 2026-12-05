@@ -152,6 +152,55 @@ assert(vim.api.nvim_get_current_buf() == buf and vim.api.nvim_get_current_win() 
 assert(vim.wo.number == true and vim.wo.relativenumber == true, "the numbers are back")
 assert(vim.api.nvim_win_get_cursor(page_win)[1] == 11, "the cursor on the same line: " .. vim.api.nvim_win_get_cursor(page_win)[1])
 assert(marks(buf) > 0, "render-markdown still draws the source")
+
+-- The page's look stays its own: a file opened in its window from the
+-- page (the panel's Enter, :e, a picker), a split from it, the page
+-- entered again by :b# and left by Space m all keep the window's line
+-- numbers and sign column for the next file. md-render sets them with
+-- :set semantics, which made every new file of that window numberless.
+do
+    local function window(label)
+        local win = vim.api.nvim_get_current_win()
+        local global = function(name)
+            return vim.api.nvim_get_option_value(name, { win = win, scope = "global" })
+        end
+        return string.format("%s: number=%s relativenumber=%s signcolumn=%s (window default: number=%s signcolumn=%s)",
+            label, tostring(vim.wo[win].number), tostring(vim.wo[win].relativenumber), vim.wo[win].signcolumn,
+            tostring(global("number")), global("signcolumn"))
+    end
+    local function numbered(label)
+        local state = window(label)
+        assert(vim.wo.number and vim.wo.relativenumber and vim.wo.signcolumn == "yes", "line numbers expected; " .. state)
+    end
+    local other = vim.fn.tempname() .. ".txt"
+    local beside = vim.fn.tempname() .. ".txt"
+    vim.fn.writefile({ "other" }, other)
+    vim.fn.writefile({ "beside" }, beside)
+    vim.api.nvim_set_current_win(page_win)
+    page_map.callback()
+    assert(vim.b[vim.api.nvim_get_current_buf()].md_render and not vim.wo.number, window("the page again"))
+    -- As the panel's Enter does it: from another window into the page's
+    -- window (md-render dresses it again on entering) and :edit at once.
+    vim.cmd("topleft vnew")
+    local side = vim.api.nvim_get_current_win()
+    vim.api.nvim_set_current_win(page_win)
+    vim.cmd.edit(other)
+    numbered("a new file opened over the page from another window, as the panel's Enter")
+    vim.api.nvim_win_close(side, true)
+    -- Back on the page by :buffer, and a split with a file from it at once.
+    vim.cmd("buffer " .. page_buf)
+    assert(not vim.wo.number and vim.wo.signcolumn == "no", "the page entered by :buffer keeps its look; " .. window("page"))
+    vim.cmd("vsplit " .. vim.fn.fnameescape(beside))
+    numbered("a file split from the page")
+    vim.cmd.close()
+    vim.api.nvim_set_current_win(page_win)
+    vim.fn.maparg("<leader>m", "n", false, true).callback()
+    numbered("Space m back to the source")
+    vim.cmd("silent! bwipeout! " .. vim.fn.bufnr(other) .. " " .. vim.fn.bufnr(beside))
+    vim.fn.delete(other)
+    vim.fn.delete(beside)
+    vim.cmd.buffer(buf)
+end
 print("MARKDOWN_PAGE_OK")
 
 -- The mermaid block: node draws it, the lines come as overlays over the

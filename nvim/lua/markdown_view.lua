@@ -185,7 +185,42 @@ function M.fit_columns(parsed, indent, max_width)
     return vim.tbl_extend("force", {}, parsed, { col_widths = fitted })
 end
 
+-- md-render dresses the window of the page (no line numbers, no sign
+-- column, no list chars) with nvim_set_option_value without
+-- scope = "local", that is :set: the window's own default changes too, and
+-- every file opened in that window afterwards (from the panel, :e, a
+-- picker), or split from it, came without line numbers until a restart.
+-- It does so on Space m, on Space m back (with the values of the source)
+-- and each time the page is entered: the panel's Enter enters the page's
+-- window and opens the file there in one go. So the window gets back the
+-- defaults of the editor (init.lua, read at setup) after Space m and
+-- whenever the page leaves it, before the next buffer takes its options;
+-- the page keeps its look as values of its own buffer only.
+local page_options = { "number", "relativenumber", "list", "signcolumn", "foldcolumn", "statuscolumn" }
+local window_defaults = {}
+
+function M.keep_window_defaults(win)
+    if not vim.api.nvim_win_is_valid(win) then
+        return
+    end
+    for name, value in pairs(window_defaults) do
+        vim.api.nvim_set_option_value(name, value, { win = win, scope = "global" })
+    end
+end
+
 function M.setup()
+    for _, name in ipairs(page_options) do
+        window_defaults[name] = vim.api.nvim_get_option_value(name, { scope = "global" })
+    end
+    vim.api.nvim_create_autocmd("BufLeave", {
+        group = vim.api.nvim_create_augroup("markdown_page_window", { clear = true }),
+        callback = function(event)
+            if vim.b[event.buf].md_render then
+                M.keep_window_defaults(vim.api.nvim_get_current_win())
+            end
+        end,
+    })
+
     -- `nvim -R` is for reading: no raw cursor line there, and a diagram
     -- never gives way to its source.
     local reader = vim.tbl_contains(vim.v.argv, "-R")
@@ -216,7 +251,9 @@ end
 -- md-render sets the filetype of the page with autocommands off, so the
 -- key back is mapped here, once the page is in the window.
 function M.page()
+    local win = vim.api.nvim_get_current_win()
     require("md-render.preview").toggle()
+    M.keep_window_defaults(win)
     local buf = vim.api.nvim_get_current_buf()
     if vim.b[buf].md_render and not vim.b[buf].markdown_page_keys then
         vim.b[buf].markdown_page_keys = true
