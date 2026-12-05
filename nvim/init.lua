@@ -318,16 +318,22 @@ map("n", "<leader>e", "<cmd>Neotree toggle reveal left<CR>", {
     desc = "File panel",
 })
 
+-- The git letters of the panel follow the repository: a file changed in a
+-- closed folder, git add / commit outside after buffer switches — neo-tree
+-- alone misses both until a restart (lua/panel_git.lua).
+require("panel_git").setup()
+
 
 -- ============================================================
 -- Tabs of open buffers (bufferline)
 -- ============================================================
 
 -- A file changed on disk by the agent (or git, or a generator) is read
--- again within a second when the buffer has no unsaved changes; the lines
--- that came changed are highlighted for a few seconds. A buffer with
--- unsaved changes is never touched: a warning and a mark
--- (vim.b.disk_conflict) instead of a question in the middle of typing
+-- again about a tenth of a second after the write (its folder is watched;
+-- a check once a second stays under the watch) when the buffer has no
+-- unsaved changes; the lines that came changed are highlighted for a few
+-- seconds. A buffer with unsaved changes is never touched: a warning and a
+-- mark (vim.b.disk_conflict) instead of a question in the middle of typing
 -- (lua/external_changes.lua).
 require("external_changes").setup()
 
@@ -828,14 +834,18 @@ end, {
 -- ============================================================
 
 -- Signs share the sign column with diagnostics. Mappings are buffer-local
--- and appear only in git-tracked buffers.
+-- and appear only in git-tracked buffers. The signs follow a file read
+-- again from disk update_debounce ms after it (the plugin's default; a
+-- diff of a long file costs a few ms), and the index or HEAD changed by git
+-- outside (add, commit, checkout) about a quarter of a second after it:
+-- gitsigns watches the git folder and waits 200 ms for the operation to end.
 require("gitsigns").setup({
     signcolumn = true,
     numhl = false,
     linehl = false,
     current_line_blame = false,
     attach_to_untracked = false,
-    update_debounce = 200,
+    update_debounce = 100,
     max_file_length = 40000,
     preview_config = {
         border = "rounded",

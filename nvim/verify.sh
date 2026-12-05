@@ -5,7 +5,8 @@
 # дерево правок на git-фикстуре, навигация (подсмотр, реализации, строка
 # «где я», свёртки, поля структур в K, переход proto ↔ Go, запрос grpcurl
 # для rpc), SQL-запросы и TODO, категории поиска и файлы того же домена,
-# дерево файлов, закреплённые файлы, переименование, оформление markdown.
+# дерево файлов, закреплённые файлы, переименование, оформление markdown,
+# файлы и git-знаки, догоняющие изменения снаружи (буфер, gitsigns, панель).
 # Плагины, парсеры и хелпер ставит install.sh; здесь они только
 # проверяются.
 #
@@ -74,7 +75,7 @@ step "Pure Lua regressions"
 for name in pairs_smoke go_lsp_smoke go_returns_smoke go_tasks_smoke \
   completion_retrigger_smoke big_file_smoke go_debug_smoke change_tree_render \
   repos_grep_smoke json_log_smoke proto_diff_smoke rpc_owner_smoke err_flow_smoke \
-  picker_mode_smoke external_changes_smoke go_tools_smoke cursor_diagnostic_smoke \
+  picker_mode_smoke external_changes_smoke panel_git_smoke go_tools_smoke cursor_diagnostic_smoke \
   completion_look_smoke call_signature_smoke completion_keys_smoke
 do
   env "${nvim_env[@]}" NVIM_CONFIG_LUA="$config_dir/lua" \

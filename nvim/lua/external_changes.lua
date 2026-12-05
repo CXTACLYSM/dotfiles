@@ -5,8 +5,11 @@
 -- shell command, and then either reloads without a word ('autoread') or
 -- stops with a question. Here instead:
 --
---   - the files of the loaded buffers, shown or not, are checked once a
---     second, so a buffer follows its file while the agent works beside it;
+--   - the folders of the loaded files are watched (FSEvents on macOS,
+--     inotify on Linux), so a buffer, shown or not, follows its file about
+--     a tenth of a second after the write while the agent works beside it;
+--     every file is also checked once a second, for what a watch misses: a
+--     folder made later, a lost event, a file written without a pause;
 --   - a buffer without unsaved changes is reloaded, the lines that came
 --     changed are highlighted for a few seconds and a notice counts them:
 --     "service.go changed on disk: +12 ~3 -1" (many files at once, as
@@ -27,6 +30,11 @@ local M = {}
 M.opts = {
     -- How often the files are checked, ms; 0 leaves it to FocusGained.
     interval_ms = 1000,
+    -- The buffers an event was about are checked this long after the last
+    -- event, ms: a git checkout deletes the file and creates it again, a
+    -- writer may truncate it first, and macOS sends the next events 50 ms
+    -- after the first. 0 turns the watch of the folders off.
+    settle_ms = 75,
     -- How long the changed lines stay highlighted, ms.
     flash_ms = 4000,
     -- A buffer longer than this is reloaded without the comparison.
@@ -41,6 +49,14 @@ local generation = {}
 -- Buffers whose file is gone: Neovim reports that at every check.
 local gone = {}
 local timer
+-- Watched folders: path -> { handle = uv_fs_event?, names = { [name in
+-- lower case] = { [buf] = true } } }. A watch without a handle could not
+-- be started and is not tried again while its folder is wanted.
+local folders = {}
+-- Buffers an event was about, checked together once the events settle.
+local pending = {}
+local settle
+local watch_queued = false
 
 -- What changed between two lists of lines: the hunks in the numbering of
 -- the new text, { first = 1-based line, count = lines, kind = "add" |
@@ -197,12 +213,22 @@ local function on_reloaded(buf)
     notice(buf, name_of(buf) .. " changed on disk: " .. summary, "Comment")
 end
 
--- Compare the loaded buffers with their files now. Each buffer by its
--- number: a plain :checktime looks only at the buffers shown in a window,
--- and a file open on a tab behind would stay old (for gopls too) until it
--- is entered. Not while a command line or a prompt is open: Neovim would
--- put the check off anyway.
-function M.check()
+-- The file of a buffer that follows its file; nil for the rest.
+local function file_of(buf)
+    if not vim.api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= "" then
+        return nil
+    end
+    local name = vim.api.nvim_buf_get_name(buf)
+    return name ~= "" and name or nil
+end
+
+-- Compare the loaded buffers (or only bufs) with their files now. Each
+-- buffer by its number: a plain :checktime looks only at the buffers shown
+-- in a window, and a file open on a tab behind would stay old (for gopls
+-- too) until it is entered. Not while a command line or a prompt is open:
+-- Neovim would put the check off anyway, and the next periodic check
+-- comes back to it.
+function M.check(bufs)
     if vim.fn.getcmdwintype() ~= "" then
         return
     end
@@ -210,10 +236,158 @@ function M.check()
     if mode.blocking or mode.mode:find("^[cr]") then
         return
     end
-    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-        if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) ~= "" then
+    for _, buf in ipairs(bufs or vim.api.nvim_list_bufs()) do
+        if file_of(buf) then
             vim.cmd("silent! checktime " .. buf)
         end
+    end
+end
+
+-- The buffers of the events, all in one check: a git checkout under twenty
+-- open files is one notice, as with the periodic check.
+local flush = vim.schedule_wrap(function()
+    local bufs = vim.tbl_keys(pending)
+    pending = {}
+    table.sort(bufs)
+    M.check(bufs)
+end)
+
+local function close(watch)
+    if watch.handle and not watch.handle:is_closing() then
+        watch.handle:stop()
+        watch.handle:close()
+    end
+    watch.handle = nil
+end
+
+-- An event of a watched folder. It comes in a fast callback, where the
+-- editor's API may not be called: only tables and the timer here. A name
+-- that is no buffer's file is someone else's (a temporary file of a
+-- rename, a log beside) and checks nothing; a name with letters outside
+-- ASCII may come in another Unicode form than the buffer's, so it checks
+-- the whole folder, as an event without a name does.
+local function on_event(path, watch, err, name)
+    if folders[path] ~= watch or not watch.handle then
+        return
+    end
+    if err then
+        -- A broken watch is dropped; the next periodic check starts it anew.
+        close(watch)
+        folders[path] = nil
+        return
+    end
+    local named = name and watch.names[name:lower()]
+    if named then
+        for buf in pairs(named) do
+            pending[buf] = true
+        end
+    elseif not name or name:find("[\128-\255]") then
+        for _, bufs in pairs(watch.names) do
+            for buf in pairs(bufs) do
+                pending[buf] = true
+            end
+        end
+    else
+        return
+    end
+    settle:stop()
+    settle:start(M.opts.settle_ms, 0, flush)
+end
+
+local function start(path, names)
+    local stat = vim.uv.fs_stat(path)
+    if not stat or stat.type ~= "directory" then
+        -- Not there yet (a new file in a new folder): the next pass.
+        return
+    end
+    local watch = { names = names, ino = stat.ino, handle = vim.uv.new_fs_event() }
+    folders[path] = watch
+    if not watch.handle then
+        return
+    end
+    local ok = watch.handle:start(path, {}, function(err, name)
+        on_event(path, watch, err, name)
+    end)
+    if not ok then
+        close(watch)
+    end
+end
+
+-- Watch the folders of the files of the loaded buffers, and only them. A
+-- folder, not the file: an agent or a formatter often writes a new file
+-- and renames it over the old one, and a watch of the file would stay on
+-- the old one; on macOS a folder costs no open file either.
+function M.watch()
+    local wanted = {}
+    if M.opts.settle_ms > 0 then
+        for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+            local file = file_of(buf)
+            if file then
+                local path = vim.fs.dirname(file)
+                local names = wanted[path] or {}
+                wanted[path] = names
+                local key = vim.fs.basename(file):lower()
+                names[key] = names[key] or {}
+                names[key][buf] = true
+            end
+        end
+    end
+    for path, watch in pairs(folders) do
+        if not wanted[path] then
+            close(watch)
+            folders[path] = nil
+        end
+    end
+    for path, names in pairs(wanted) do
+        local watch = folders[path]
+        local stat = watch and vim.uv.fs_stat(path)
+        if watch and not (stat and stat.ino == watch.ino) then
+            -- The folder was removed, or removed and made again: inotify
+            -- would go on watching the old one.
+            close(watch)
+            folders[path] = nil
+            watch = nil
+        end
+        if watch then
+            watch.names = names
+        else
+            start(path, names)
+        end
+    end
+end
+
+-- The folders being watched, sorted.
+function M.watched()
+    local paths = {}
+    for path, watch in pairs(folders) do
+        if watch.handle then
+            table.insert(paths, path)
+        end
+    end
+    table.sort(paths)
+    return paths
+end
+
+local function queue_watch()
+    if watch_queued then
+        return
+    end
+    watch_queued = true
+    -- After the event: a buffer being unloaded is still loaded in BufUnload.
+    vim.schedule(function()
+        watch_queued = false
+        M.watch()
+    end)
+end
+
+local function unwatch()
+    for path, watch in pairs(folders) do
+        close(watch)
+        folders[path] = nil
+    end
+    pending = {}
+    if settle then
+        settle:stop()
     end
 end
 
@@ -262,7 +436,13 @@ function M.setup(opts)
             before[event.buf] = nil
             generation[event.buf] = nil
             gone[event.buf] = nil
+            pending[event.buf] = nil
         end,
+    })
+    -- The set of files changed: the watched folders follow it.
+    vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile", "BufFilePost", "BufWritePost", "BufUnload" }, {
+        group = group,
+        callback = queue_watch,
     })
 
     if timer then
@@ -270,18 +450,27 @@ function M.setup(opts)
         timer:close()
         timer = nil
     end
+    unwatch()
+    if M.opts.settle_ms > 0 then
+        settle = settle or vim.uv.new_timer()
+        M.watch()
+    end
     if M.opts.interval_ms > 0 then
         timer = vim.uv.new_timer()
-        timer:start(M.opts.interval_ms, M.opts.interval_ms, vim.schedule_wrap(M.check))
-        vim.api.nvim_create_autocmd("VimLeavePre", {
-            group = group,
-            callback = function()
-                if timer then
-                    timer:stop()
-                end
-            end,
-        })
+        timer:start(M.opts.interval_ms, M.opts.interval_ms, vim.schedule_wrap(function()
+            M.watch()
+            M.check()
+        end))
     end
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+        group = group,
+        callback = function()
+            if timer then
+                timer:stop()
+            end
+            unwatch()
+        end,
+    })
 end
 
 return M

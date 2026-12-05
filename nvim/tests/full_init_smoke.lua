@@ -292,6 +292,132 @@ do
     vim.fn.delete(file)
 end
 
+-- A file written beside the editor (the agent, git) reaches its buffer and
+-- the git signs in a fraction of a second: the watch of its folder reads it
+-- again (the check once a second is off here, so nothing else could), and
+-- gitsigns diffs it against the index. A git add outside clears the signs
+-- by gitsigns' own watch of the git folder. The same in a linked worktree
+-- (dev -b), whose index lives in the main repository's .git/worktrees.
+do
+    local external = require("external_changes")
+    local opts = vim.deepcopy(external.opts)
+    external.setup({ interval_ms = 0 })
+    local root = vim.fn.tempname()
+    local function run(dir, command)
+        local result = vim.system(command, { cwd = dir, text = true }):wait()
+        assert(result.code == 0, table.concat(command, " ") .. ": " .. (result.stderr or ""))
+    end
+    local function git(...)
+        run(root, { "git", "-c", "user.name=t", "-c", "user.email=t@t", ... })
+    end
+    vim.fn.mkdir(root, "p")
+    git("init", "-q", "-b", "main")
+    vim.fn.writefile({ "one", "two" }, root .. "/a.txt")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "init")
+    git("worktree", "add", "-q", "-b", "task", root .. "-task")
+
+    local function follow(dir, what)
+        vim.cmd.edit(dir .. "/a.txt")
+        local buf = vim.api.nvim_get_current_buf()
+        local function added()
+            local status = vim.b[buf].gitsigns_status_dict
+            return status and status.added
+        end
+        assert(vim.wait(5000, function() return added() ~= nil end, 10), what .. ": gitsigns did not attach")
+        local function state()
+            return string.format("lines %d, signs of added lines %s, watched folders %s",
+                vim.api.nvim_buf_line_count(buf), tostring(added()), vim.inspect(external.watched()))
+        end
+
+        local started = vim.uv.hrtime()
+        run(dir, { "sh", "-c", "printf 'three\\n' >> a.txt" })
+        local ok = vim.wait(3000, function()
+            return vim.api.nvim_buf_line_count(buf) == 3 and added() == 1
+        end, 5)
+        local took = (vim.uv.hrtime() - started) / 1e6
+        assert(ok, what .. ": a line appended outside did not reach the buffer and its signs in 3 s: " .. state())
+        assert(took < 1000, string.format("%s: the appended line reached the signs in %.0f ms; expected about 0.2 s"
+            .. " (the folder watch 75 ms, gitsigns update_debounce 100 ms)", what, took))
+
+        started = vim.uv.hrtime()
+        run(dir, { "git", "add", "a.txt" })
+        ok = vim.wait(3000, function() return added() == 0 end, 5)
+        took = (vim.uv.hrtime() - started) / 1e6
+        assert(ok, what .. ": git add outside did not clear the signs in 3 s: " .. state())
+        assert(took < 1500, string.format("%s: git add cleared the signs in %.0f ms; expected about 0.3 s"
+            .. " (gitsigns waits 200 ms after the git folder changes)", what, took))
+        vim.cmd("bwipeout!")
+    end
+    follow(root, "the main worktree")
+    follow(root .. "-task", "a linked worktree")
+
+    external.setup(opts)
+    vim.fn.delete(root .. "-task", "rf")
+    vim.fn.delete(root, "rf")
+end
+
+-- The git letters of the file panel (Space e) follow the repository after
+-- buffer switches with the panel open (neo-tree's own watch of .git stops
+-- then) and for a file in a closed folder (neo-tree watches only the open
+-- ones): lua/panel_git.lua asks neo-tree for git status.
+do
+    local home = vim.fn.getcwd()
+    local root = assert(vim.uv.fs_realpath(vim.fn.fnamemodify(vim.fn.tempname(), ":h"))) .. "/panel-git"
+    vim.fn.mkdir(root .. "/sub", "p")
+    vim.fn.mkdir(root .. "/deep/inner", "p")
+    local function run(command)
+        local result = vim.system(command, { cwd = root, text = true }):wait()
+        assert(result.code == 0, table.concat(command, " ") .. ": " .. (result.stderr or ""))
+    end
+    for name, text in pairs({ ["a.txt"] = "a", ["sub/b.txt"] = "b", ["c.txt"] = "c", ["deep/inner/d.txt"] = "d" }) do
+        vim.fn.writefile({ text }, root .. "/" .. name)
+    end
+    run({ "git", "init", "-q", "-b", "main" })
+    run({ "git", "add", "." })
+    run({ "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init" })
+
+    vim.cmd.cd(root)
+    assert(vim.wait(3000, function() return require("panel_git").watched() == root end, 10),
+        "the panel watch follows :cd: " .. tostring(require("panel_git").watched()))
+    vim.cmd.edit(root .. "/a.txt")
+    vim.cmd("Neotree show reveal left")
+    local git = require("neo-tree.git")
+    -- The status letters neo-tree keeps for a file: ".M" changed, "M." staged.
+    local function letters(name)
+        local worktree = git.worktrees[root]
+        return worktree and worktree.status and (worktree.status[root .. "/" .. name] or "clean") or "no status yet"
+    end
+    assert(vim.wait(5000, function() return letters("a.txt") ~= "no status yet" end, 10), "neo-tree ran no git status")
+    -- Buffer switches with the panel open: the panel follows the file.
+    for index = 1, 6 do
+        vim.cmd.edit(root .. (index % 2 == 0 and "/a.txt" or "/sub/b.txt"))
+        vim.wait(300)
+    end
+    run({ "sh", "-c", "printf 'x\\n' >> c.txt" })
+    assert(vim.wait(3000, function() return letters("c.txt") == ".M" end, 10), "c.txt changed: " .. letters("c.txt"))
+    vim.wait(1200) -- past neo-tree's own once-a-second limit
+
+    run({ "git", "add", "c.txt" })
+    assert(vim.wait(3000, function() return letters("c.txt") == "M." end, 10),
+        "git add outside after buffer switches: the panel still shows c.txt as " .. letters("c.txt")
+        .. " after 3 s, expected M. (staged)")
+    vim.wait(1200)
+    run({ "sh", "-c", "printf 'y\\n' >> deep/inner/d.txt" })
+    assert(vim.wait(3000, function() return letters("deep/inner/d.txt") == ".M" end, 10),
+        "a file changed in a closed folder: the panel still shows it as " .. letters("deep/inner/d.txt")
+        .. " after 3 s, expected .M")
+
+    vim.cmd("Neotree close")
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.startswith(vim.api.nvim_buf_get_name(buf), root) then
+            vim.api.nvim_buf_delete(buf, { force = true })
+        end
+    end
+    vim.cmd.cd(home)
+    vim.fn.delete(root, "rf")
+end
+
 local diagnostics = vim.diagnostic.config()
 assert(diagnostics.virtual_text == false and diagnostics.virtual_lines == false,
     "no built-in diagnostic text: it cut what did not fit")
