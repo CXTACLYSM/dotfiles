@@ -1,8 +1,12 @@
 -- Markdown drawn for reading (render-markdown.nvim): headings, code blocks,
--- tables, lists, quotes and links are drawn over the text. The cursor line
--- and Insert mode show the raw markdown; a read-only `nvim -R` (the tmux
--- documentation popup) keeps every line drawn. Space M switches the buffer
--- between drawn and raw.
+-- tables, lists, quotes and links are drawn over the text. Reading with
+-- j / k keeps the cursor line drawn too: a line that turned raw under the
+-- cursor unfolded its links into whole URLs and wrapped the paragraph
+-- anew, so the text jumped at every step. Insert mode and a Visual
+-- selection show the raw markdown of their lines, Space M the whole buffer
+-- raw and back. A long line (an agent writes a paragraph on one line)
+-- wraps between words, and the next screen line of a list item starts
+-- under its text, not under the bullet.
 --
 -- Space m shows the file as a page (md-render.nvim): the markdown is
 -- rendered into a read-only buffer of its own ("README.md [render]",
@@ -82,7 +86,16 @@ function M.config(reader)
             checked = { icon = "☑" },
             custom = { todo = { rendered = "◐" } },
         },
-        anti_conceal = { enabled = not reader },
+        -- Normal, operator-pending and the command line keep the cursor
+        -- line drawn (see above): render-markdown's own marks stay
+        -- (anti_conceal), and so does the concealing of Tree-sitter, which
+        -- hides the URL of a link and the ** of bold (concealcursor, empty
+        -- by default: every mode showed it raw). `nvim -R` never shows a
+        -- raw line.
+        anti_conceal = { enabled = not reader, disabled_modes = { "n", "no", "c" } },
+        win_options = {
+            concealcursor = { rendered = "nc" },
+        },
         -- Floats (K, signature help, the docs of completion) are scratch
         -- buffers sized by their text: there a code block is drawn as wide
         -- as its text, without pads, a minimum width and the bar with the
@@ -243,8 +256,107 @@ function M.setup()
     local tables = require("md-render.markdown_table")
     local render = tables.render
     tables.render = function(parsed, indent, max_width, _, buf_dir)
-        return render(M.fit_columns(parsed, indent, max_width), indent, max_width, true, buf_dir)
+        return M.close_table(indent, render(M.fit_columns(parsed, indent, max_width), indent, max_width, true, buf_dir))
     end
+
+    -- Wrap only at a space: a path (internal/payment/client.go) or a word
+    -- with a hyphen (HTTP-клиент) is not split at its / or -. 'breakat' is
+    -- global and counts only where 'linebreak' is on, all of it prose: the
+    -- markdown windows of M.reading_window, the docs of completion (sized
+    -- by nvim_win_text_height, lua/completion_look.lua) and the commit
+    -- message of gitsigns' diff panel.
+    vim.o.breakat = " \t"
+    local group = vim.api.nvim_create_augroup("markdown_reading", { clear = true })
+    vim.api.nvim_create_autocmd({ "BufWinEnter", "FileType" }, {
+        group = group,
+        callback = function(event)
+            local win = vim.api.nvim_get_current_win()
+            if vim.api.nvim_win_get_buf(win) == event.buf then
+                M.reading_window(win)
+            end
+        end,
+    })
+end
+
+-- A long markdown line wraps between words (linebreak), and the screen
+-- lines of a list item after the first start under its text
+-- (breakindent, list:-1 by the 'formatlistpat' of the markdown
+-- ftplugin). Only in a file window: a float (K, the docs of completion)
+-- is sized by its text wrapped at any character, and wrapping between
+-- words would push its last line out. Values of the window for this
+-- buffer only (scope = "local"): the next file of the window keeps its
+-- own.
+function M.reading_window(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[buf].filetype ~= "markdown" or vim.bo[buf].buftype ~= ""
+        or vim.api.nvim_win_get_config(win).relative ~= "" then
+        return
+    end
+    for name, value in pairs({ linebreak = true, breakindent = true, breakindentopt = "list:-1" }) do
+        vim.api.nvim_set_option_value(name, value, { win = win, scope = "local" })
+    end
+end
+
+-- md-render draws a table of the page open at the top and at the bottom:
+-- the bars of the columns start at the header row and stop after the last
+-- one, so the table looked cut off, and its rules ran through the bars
+-- (│───│). The table gets a top and a bottom border here, and its rules
+-- the joints of a box (├───┼───┤): drawn from its own first and last
+-- line, so wrapped cells and any widths fit. The two new lines take the
+-- border colour and the source rows of the lines next to them (the page
+-- keeps its cursor and scroll in step with the source); image placements
+-- in cells move down one line. Arguments and results are those of
+-- md-render's markdown_table.render.
+local function border(line, indent, left, joint, right)
+    local body = line:sub(#indent + 1)
+    local chars = vim.fn.split(body, "\\zs")
+    local bars = 0
+    for _, char in ipairs(chars) do
+        bars = bars + (char == "│" and 1 or 0)
+    end
+    local out, seen = { indent }, 0
+    for _, char in ipairs(chars) do
+        if char == "│" then
+            seen = seen + 1
+            table.insert(out, seen == 1 and left or (seen == bars and right or joint))
+        else
+            table.insert(out, string.rep("─", vim.fn.strdisplaywidth(char)))
+        end
+    end
+    return table.concat(out)
+end
+
+function M.close_table(indent, lines, highlights, links, images, offsets)
+    if not lines or #lines == 0 or not lines[1]:sub(#indent + 1):find("^│") then
+        return lines, highlights, links, images, offsets
+    end
+    local function rule(line)
+        return line:sub(#indent + 1):find("^[│─]+$") ~= nil
+    end
+    for i, line in ipairs(lines) do
+        if rule(line) then
+            lines[i] = border(line, indent, "├", "┼", "┤")
+        end
+    end
+    local top = border(lines[1], indent, "┌", "┬", "┐")
+    local bottom = border(lines[#lines], indent, "└", "┴", "┘")
+    local function colour(line)
+        return { { col = #indent, end_col = #line, hl = "FloatBorder" } }
+    end
+    table.insert(lines, 1, top)
+    table.insert(lines, bottom)
+    table.insert(highlights, 1, colour(top))
+    table.insert(highlights, colour(bottom))
+    table.insert(links, 1, {})
+    table.insert(links, {})
+    if offsets then
+        table.insert(offsets, 1, offsets[1] or 0)
+        table.insert(offsets, offsets[#offsets] or 0)
+    end
+    for _, image in ipairs(images or {}) do
+        image.line_offset = image.line_offset + 1
+    end
+    return lines, highlights, links, images, offsets
 end
 
 -- The window between the source and its page (md-render.nvim), in place.

@@ -1437,11 +1437,14 @@ go_tasks.setup({
 -- Markdown
 -- ============================================================
 
--- README, docs and LSP hover drawn for reading, mermaid diagrams drawn as
--- box art over their blocks (lua/markdown_view.lua). Space m shows the
--- file as a page (md-render: a read-only rendered buffer in place of the
--- source, reflowed to the window) and back; Space M shows the raw text of
--- the buffer and back.
+-- README, docs and LSP hover drawn for reading, the cursor line too (raw
+-- in Insert mode), long lines wrapped between words, mermaid diagrams
+-- drawn as box art over their blocks (lua/markdown_view.lua); the window
+-- bar names the section (lua/breadcrumbs.lua), and Neovim's own gO lists
+-- the headings, ]] / [[ jump between them. Space m shows the file as a
+-- page (md-render: a read-only rendered buffer in place of the source,
+-- reflowed to the window) and back; Space M shows the raw text of the
+-- buffer and back.
 local markdown_view = require("markdown_view")
 
 markdown_view.setup()

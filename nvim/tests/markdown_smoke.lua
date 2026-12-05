@@ -1,7 +1,9 @@
 -- Markdown read view with the full init.lua: drawn on open, no Nerd Font
 -- glyphs anywhere in the config, callout titles cover their raw text,
--- Space m toggles the buffer, LSP hover floats are drawn too, the theme
--- colours the headings, and `nvim -R` keeps the cursor line drawn.
+-- Space m toggles the buffer, page tables are closed boxes, the cursor line
+-- stays drawn while reading, long lines wrap between words, the window bar
+-- names the section, LSP hover floats are drawn too, the theme colours the
+-- headings, and `nvim -R` keeps the cursor line drawn.
 local view = require("markdown_view")
 
 local function private_use(text)
@@ -28,6 +30,9 @@ walk(config, "config")
 assert(config.sign.enabled == false, "no signs: the column belongs to git and diagnostics")
 assert(config.latex.enabled == false, "no external LaTeX converter")
 assert(config.anti_conceal.enabled == true, "raw cursor line while editing")
+assert(vim.deep_equal(config.anti_conceal.disabled_modes, { "n", "no", "c" }) and config.win_options.concealcursor.rendered == "nc",
+    "reading keeps the cursor line drawn: no raw line in Normal, operator-pending and command-line mode; got "
+    .. vim.inspect({ config.anti_conceal.disabled_modes, config.win_options.concealcursor }))
 assert(view.config(true).anti_conceal.enabled == false, "nvim -R draws the cursor line too")
 assert(config.checkbox.checked.icon == "☑" and config.checkbox.unchecked.icon == "☐", "plain checkboxes")
 for name, callout in pairs(config.callout) do
@@ -65,6 +70,50 @@ assert(view.fit_columns(wide_key, "", 70) == wide_key, "no column falls short: m
 local fits = vim.tbl_extend("force", {}, starved, { col_widths = { 6, 40 } })
 assert(view.fit_columns(fits, "", 70) == fits, "a table that fits is untouched")
 print("MARKDOWN_TABLE_WIDTHS_OK")
+
+-- A page table in a closed box: md-render leaves it open at the top and
+-- the bottom (the bars start at the header row and look cut off) and runs
+-- its rules through the bars. The borders come from the table's own lines
+-- (wide characters, wrapped cells), take the border colour and the source
+-- rows next to them; image placements move down one line.
+do
+    local indent = "  "
+    local lines = {
+        indent .. "│ Окно   │ Что в нём  │",
+        indent .. "│────────│────────────│",
+        indent .. "│ editor │ набрано    │",
+        indent .. "│        │ devlog     │",
+        indent .. "│────────│────────────│",
+        indent .. "│ 名前   │ x          │",
+    }
+    local hls = { {}, {}, {}, {}, {}, {} }
+    local links = { {}, {}, {}, {}, {}, {} }
+    local images = { { line_offset = 5 } }
+    local offsets = { 0, 1, 2, 2, 2, 3 }
+    local out, out_hls, out_links, out_images, out_offsets = view.close_table(indent, lines, hls, links, images, offsets)
+    local want = {
+        indent .. "┌────────┬────────────┐",
+        indent .. "│ Окно   │ Что в нём  │",
+        indent .. "├────────┼────────────┤",
+        indent .. "│ editor │ набрано    │",
+        indent .. "│        │ devlog     │",
+        indent .. "├────────┼────────────┤",
+        indent .. "│ 名前   │ x          │",
+        indent .. "└────────┴────────────┘",
+    }
+    assert(vim.deep_equal(out, want), "a closed box with joints:\n" .. table.concat(out, "\n"))
+    for _, line in ipairs(out) do
+        assert(vim.fn.strdisplaywidth(line) == vim.fn.strdisplaywidth(want[1]), "every line as wide as the box: " .. line)
+    end
+    assert(#out_hls == 8 and out_hls[1][1].hl == "FloatBorder" and out_hls[8][1].hl == "FloatBorder" and #out_links == 8,
+        "the borders take the border colour and no links")
+    assert(vim.deep_equal(out_offsets, { 0, 0, 1, 2, 2, 2, 3, 3 }), "the borders take the source rows next to them: "
+        .. vim.inspect(out_offsets))
+    assert(out_images[1].line_offset == 6, "an image placement moves down one line")
+    local plain = { "not a table" }
+    assert(view.close_table("", plain, { {} }, { {} }, {}, { 0 }) == plain, "anything else is left as it is")
+end
+print("MARKDOWN_TABLE_BOX_OK")
 
 local ns = assert(vim.api.nvim_get_namespaces()["render-markdown.nvim"], "render-markdown namespace")
 
@@ -138,6 +187,28 @@ assert(vim.api.nvim_buf_get_name(page_buf):find("[render]", 1, true), "named aft
 local page_text = table.concat(vim.api.nvim_buf_get_lines(page_buf, 0, -1, false), "\n")
 assert(page_text:find("Title", 1, true) and not page_text:find("# Title", 1, true), "the heading without its #: " .. page_text)
 assert(page_text:find("│", 1, true) and page_text:find("│ a ", 1, true), "the table boxed: " .. page_text)
+do
+    local page_lines = vim.api.nvim_buf_get_lines(page_buf, 0, -1, false)
+    local header
+    for i, line in ipairs(page_lines) do
+        if line:find("│ a ", 1, true) then
+            header = i
+            break
+        end
+    end
+    local last = header
+    -- Rows and rules; a class like [│├] would match bytes, not characters.
+    local function inside(line)
+        return line and (line:find("^%s*│") or line:find("^%s*├")) ~= nil
+    end
+    while inside(page_lines[last + 1]) do
+        last = last + 1
+    end
+    assert(page_lines[header - 1]:find("^%s*┌─") and page_lines[header + 1]:find("^%s*├─.*┼.*┤%s*$")
+        and (page_lines[last + 1] or ""):find("^%s*└─.*┴.*┘%s*$"),
+        "the page table is a closed box, not cut off at the top:\n"
+        .. table.concat(vim.list_slice(page_lines, header - 1, last + 1), "\n"))
+end
 assert(not page_text:find("…", 1, true) and page_text:find("several rows", 1, true),
     "a wide cell wraps instead of being cut: " .. page_text)
 assert(page_text:find("│ editor ", 1, true) and page_text:find("│ server ", 1, true),
@@ -202,6 +273,84 @@ do
     vim.cmd.buffer(buf)
 end
 print("MARKDOWN_PAGE_OK")
+
+-- Reading. The cursor line stays drawn in Normal mode: render-markdown
+-- keeps its marks there (anti_conceal) and Tree-sitter keeps the URL of a
+-- link hidden (concealcursor). A long line wraps between words with list
+-- items indented under their text, in a markdown file window only: not in
+-- the next file of the window, not in a float sized by its text.
+do
+    vim.api.nvim_set_current_win(page_win)
+    vim.cmd.buffer(buf)
+    local function row_marks(row)
+        return #vim.api.nvim_buf_get_extmarks(buf, ns, { row, 0 }, { row, -1 }, {})
+    end
+    vim.api.nvim_win_set_cursor(page_win, { 1, 0 })
+    vim.wait(300)
+    local away = row_marks(2)
+    vim.api.nvim_win_set_cursor(page_win, { 3, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+    vim.wait(300)
+    assert(away > 0 and row_marks(2) == away,
+        string.format("the link line under the cursor keeps its drawing in Normal mode: %d marks away, %d under the cursor",
+            away, row_marks(2)))
+    assert(vim.wo[page_win].concealcursor == "nc", "the link's URL stays hidden on the cursor line: concealcursor="
+        .. vim.wo[page_win].concealcursor)
+
+    local function wrap(win)
+        return string.format("linebreak=%s breakindent=%s breakindentopt=%s", tostring(vim.wo[win].linebreak),
+            tostring(vim.wo[win].breakindent), vim.wo[win].breakindentopt)
+    end
+    assert(vim.wo[page_win].linebreak and vim.wo[page_win].breakindent and vim.wo[page_win].breakindentopt == "list:-1",
+        "a markdown window wraps between words, list items under their text: " .. wrap(page_win))
+    assert(vim.o.breakat == " \t", "only at a space: a path or a hyphenated word stays whole; breakat=" .. vim.inspect(vim.o.breakat))
+    local text_file = vim.fn.tempname() .. ".txt"
+    vim.fn.writefile({ "plain" }, text_file)
+    vim.cmd.edit(text_file)
+    assert(not vim.wo[page_win].linebreak and not vim.wo[page_win].breakindent
+        and not vim.api.nvim_get_option_value("linebreak", { win = page_win, scope = "global" }),
+        "the next file of the window keeps its own wrapping: " .. wrap(page_win))
+    vim.cmd.buffer(buf)
+    assert(vim.wo[page_win].linebreak, "back to the markdown file: " .. wrap(page_win))
+    vim.cmd("silent! bwipeout! " .. vim.fn.bufnr(text_file))
+    vim.fn.delete(text_file)
+
+    local scratch = vim.api.nvim_create_buf(false, true)
+    vim.bo[scratch].filetype = "markdown"
+    local float = vim.api.nvim_open_win(scratch, false, { relative = "editor", row = 1, col = 1, width = 20, height = 3 })
+    vim.api.nvim_win_call(float, function()
+        vim.api.nvim_exec_autocmds("BufWinEnter", { buffer = scratch })
+    end)
+    assert(not vim.wo[float].linebreak, "a markdown float keeps wrapping at any character (its size counts on it)")
+    vim.api.nvim_win_close(float, true)
+end
+
+-- The sections of a markdown file in the window bar, by their headings
+-- without the marks of code and emphasis.
+do
+    local doc = vim.fn.tempname() .. ".md"
+    vim.fn.writefile({ "# Plan", "", "## Steps `one`", "", "text", "", "### Status **now**", "", "- item", "", "## Risks" }, doc)
+    vim.cmd.edit(doc)
+    local doc_buf = vim.api.nvim_get_current_buf()
+    wait_for(function()
+        return vim.treesitter.highlighter.active[doc_buf] ~= nil
+    end, "Tree-sitter on the markdown file")
+    local breadcrumbs = require("breadcrumbs")
+    local function at(row)
+        return table.concat(breadcrumbs.scopes(doc_buf, row - 1, 0), " › ")
+    end
+    assert(at(5) == "Plan › Steps one", "in a section: " .. at(5))
+    assert(at(9) == "Plan › Steps one › Status now", "in a subsection: " .. at(9))
+    assert(at(11) == "Plan › Risks", "the next section: " .. at(11))
+    vim.api.nvim_win_set_cursor(0, { 9, 0 })
+    local bar = breadcrumbs.render()
+    assert(bar:find("Status now", 1, true) and bar:find("BreadcrumbSection", 1, true), "the bar names the section: " .. bar)
+    vim.cmd("silent! bwipeout! " .. doc_buf)
+    vim.fn.delete(doc)
+    vim.api.nvim_set_current_win(page_win)
+    vim.cmd.buffer(buf)
+end
+print("MARKDOWN_READING_OK")
 
 -- The mermaid block: node draws it, the lines come as overlays over the
 -- source in box-drawing characters; the cursor inside reveals the source.

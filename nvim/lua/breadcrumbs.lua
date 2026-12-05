@@ -1,8 +1,10 @@
 -- Breadcrumbs in the window bar: the file relative to the project and the
--- Go scopes around the cursor, outermost first:
+-- Go scopes around the cursor, outermost first, or in a markdown file the
+-- sections the cursor is in, by their headings:
 --
 --   󰟓 internal/order/service.go › 󰆧 (s *Service) PlaceOrder › 󰊕 func
 --   󰟓 internal/order/model.go › 󰙅 Order › 󰜢 Total
+--    docs/plan.md › Migration › Plan › Status
 --
 -- The file has the icon of its type (nvim-web-devicons, as in the file
 -- tree and the tabs), the directories are dim and the name is bright; each
@@ -128,6 +130,16 @@ local labels = {
     var_spec = function(node, bufnr)
         return "variable", package_level(node) and field_text(node, "name", bufnr) or nil
     end,
+    -- A markdown section, named by its heading without the marks of code
+    -- and emphasis.
+    section = function(node, bufnr)
+        local heading = node:named_child(0)
+        local content = heading and heading:type():find("_heading$") and heading:field("heading_content")[1]
+        if not content then
+            return "section", nil
+        end
+        return "section", vim.trim((text(content, bufnr):gsub("`", ""):gsub("%*%*", ""):gsub("__", "")))
+    end,
 }
 
 -- The scopes around (row, col), outermost first: { kind, text }. Empty
@@ -199,6 +211,7 @@ local kind_groups = {
     field = "BreadcrumbField",
     constant = "BreadcrumbConstant",
     variable = "BreadcrumbVariable",
+    section = "BreadcrumbSection",
 }
 
 function M.render()
@@ -281,6 +294,7 @@ local function set_highlights()
         BreadcrumbField = exists("@variable.member") and "@variable.member" or "Identifier",
         BreadcrumbConstant = "Constant",
         BreadcrumbVariable = "Identifier",
+        BreadcrumbSection = "Title",
         BreadcrumbModified = "DiagnosticWarn",
         BreadcrumbPin = "Special",
     }) do
