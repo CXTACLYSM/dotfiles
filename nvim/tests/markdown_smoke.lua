@@ -397,6 +397,82 @@ do
 end
 print("MARKDOWN_CODE_OK")
 
+-- One colour for one meaning, alike in the buffer (render-markdown) and on
+-- the page (md-render): headings one warm colour, H3 and deeper bold text,
+-- a band under H1 only; links lavender and underlined; list marks and the
+-- borders of tables one dim grey; code on the dark ground; the text of
+-- quotes, bold and italic in the colour of text. The page uses groups of
+-- its own instead of the editor-wide Underlined, Special, FloatBorder and
+-- String, and a code block gets its ground as a band across the window.
+do
+    local function hl(name)
+        return vim.api.nvim_get_hl(0, { name = name, link = false })
+    end
+    local function x(value)
+        return value and string.format("#%06x", value) or "none"
+    end
+    local function same(what, buffer_value, page_value)
+        assert(buffer_value ~= nil and buffer_value == page_value,
+            string.format("%s: the buffer has %s, the page %s", what, x(buffer_value), x(page_value)))
+    end
+    local text = hl("Normal").fg
+    local h1, h2, h3 = hl("@markup.heading.1.markdown"), hl("@markup.heading.2.markdown"), hl("@markup.heading.3.markdown")
+    same("H1", h1.fg, hl("MdRenderH1").fg)
+    same("H2", h2.fg, hl("MdRenderH2").fg)
+    same("H3", h3.fg, hl("MdRenderH3").fg)
+    assert(h1.fg == h2.fg and h3.fg == text and h3.bold, string.format(
+        "headings one warm colour, H3 bold text: H1 %s, H2 %s, H3 %s (text %s)", x(h1.fg), x(h2.fg), x(h3.fg), x(text)))
+    assert(vim.deep_equal(view.config(false).heading.backgrounds, { "RenderMarkdownH1Bg", "MarkdownHeadingNoBand" })
+        and hl("RenderMarkdownH1Bg").bg and not hl("MarkdownHeadingNoBand").bg,
+        "a band under H1 only: deeper levels fell back to DiffAdd / DiffChange")
+    local link = hl("@markup.link.label.markdown_inline")
+    same("links", link.fg, hl("MarkdownPageLink").fg)
+    assert(link.underline and hl("MarkdownPageLink").underline, "links underlined in both")
+    same("list marks", hl("RenderMarkdownBullet").fg, hl("MarkdownPageMarker").fg)
+    same("list numbers", hl("@markup.list.markdown").fg, hl("MarkdownPageMarker").fg)
+    same("table borders", hl("RenderMarkdownTableRow").fg, hl("MarkdownPageBorder").fg)
+    assert(not hl("MarkdownPageBorder").bg, "page borders without the dark ground of floats")
+    same("code ground", hl("RenderMarkdownCode").bg, hl("MarkdownPageCodeGround").bg)
+    assert(not hl("MarkdownPageCodeGround").fg, "the ground of a code block has no colour of text: as a line highlight it covered the colours of the code")
+    for _, name in ipairs({ "MarkdownPageCode", "@markup.raw.block.markdown", "@markup.quote.markdown",
+        "@markup.strong.markdown_inline", "@markup.italic.markdown_inline" }) do
+        assert(hl(name).fg == text, string.format("%s in the colour of text: %s, text %s", name, x(hl(name).fg), x(text)))
+    end
+
+    vim.api.nvim_set_current_win(page_win)
+    vim.cmd.buffer(buf)
+    view.page()
+    local page = vim.api.nvim_get_current_buf()
+    local used, code_band, link_starts = {}, false, {}
+    local marks = vim.api.nvim_buf_get_extmarks(page, -1, 0, -1, { details = true })
+    for _, mark in ipairs(marks) do
+        code_band = code_band or mark[4].line_hl_group == "MarkdownPageCodeGround"
+        local group = mark[4].hl_group
+        if type(group) == "string" then
+            -- md-render's own mark of a link (Underlined with its URL, to be
+            -- clicked) stays; its colour comes from MarkdownPageLink.
+            if not (group == "Underlined" and mark[4].url) then
+                used[group] = true
+            end
+            if group == "MarkdownPageLink" then
+                link_starts[mark[2] .. ":" .. mark[3]] = true
+            end
+        end
+    end
+    for _, editor_group in ipairs({ "Underlined", "Special", "FloatBorder", "String" }) do
+        assert(not used[editor_group], "the page still colours with the editor-wide " .. editor_group)
+    end
+    for _, mark in ipairs(marks) do
+        if mark[4].hl_group == "Underlined" and mark[4].url then
+            assert(link_starts[mark[2] .. ":" .. mark[3]], "a link of the page without its colour: " .. mark[4].url)
+        end
+    end
+    assert(used.MarkdownPageLink and used.MarkdownPageBorder and code_band,
+        "the page's own groups in use (link, border, code to the edge): " .. vim.inspect(vim.tbl_keys(used)))
+    view.page()
+end
+print("MARKDOWN_PALETTE_OK")
+
 -- The mermaid block: node draws it, the lines come as overlays over the
 -- source in box-drawing characters; the cursor inside reveals the source.
 local diagram_ns = assert(vim.api.nvim_get_namespaces().markdown_diagrams, "markdown_diagrams namespace")

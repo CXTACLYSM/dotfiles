@@ -205,17 +205,57 @@ require("catppuccin").setup({
         which_key = true,
         nvim_web_devicons = true,
     },
-    -- Markdown reads as text (lua/markdown_view.lua): code inside a line is
-    -- near-white on the dark ground of code blocks instead of the green of
-    -- strings in a grey box, and bold is bold instead of red — alike in the
-    -- buffer (render-markdown) and on the page of Space m (md-render).
+    -- Markdown reads as text (lua/markdown_view.lua), one colour for one
+    -- meaning, alike in the buffer (render-markdown) and on the page of
+    -- Space m (md-render, whose own groups markdown_view.page_palette puts
+    -- in place of the editor-wide ones it uses):
+    --   headings — one warm colour: H1 and H2 peach, H1 on a band of it,
+    --     H3 and deeper bold text; the level is the band, the icon of the
+    --     page and the window bar, not a rainbow where red read as an
+    --     error and green as a ticked box;
+    --   code — near-white on the dark ground, inside a line and in a block
+    --     (the page had its blocks on no ground, the buffer a block with no
+    --     parser green);
+    --   links — lavender, underlined;
+    --   text of quotes and callouts — the colour of text (the buffer had
+    --     it pink); bold is bold and italic italic, not red;
+    --   the marks around the text — list bullets and numbers, the borders
+    --     of tables, rules, the bars of quotes — one dim grey, so the text
+    --     comes first.
     custom_highlights = function(colors)
-        return {
+        local band = require("catppuccin.utils.colors").darken(colors.peach, 0.095, colors.base)
+        local groups = {
             ["@markup.raw.markdown_inline"] = { fg = colors.rosewater },
             RenderMarkdownCodeInline = { bg = colors.mantle },
             MdRenderInlineCode = { fg = colors.rosewater, bg = colors.mantle },
             ["@markup.strong.markdown_inline"] = { fg = colors.text, style = { "bold" } },
+            ["@markup.italic.markdown_inline"] = { fg = colors.text, style = { "italic" } },
+            ["@markup.raw.block.markdown"] = { fg = colors.text },
+            ["@markup.quote.markdown"] = { fg = colors.text },
+            ["@markup.list.markdown"] = { fg = colors.overlay1 },
+            ["@markup.link.label.markdown_inline"] = { fg = colors.lavender, style = { "underline" } },
+            ["@markup.link.url.markdown_inline"] = { fg = colors.lavender, style = { "underline" } },
+            RenderMarkdownLink = { fg = colors.lavender },
+            RenderMarkdownBullet = { fg = colors.overlay1 },
+            RenderMarkdownQuote = { fg = colors.overlay1 },
+            RenderMarkdownTableHead = { fg = colors.overlay0 },
+            RenderMarkdownTableRow = { fg = colors.overlay0 },
+            RenderMarkdownDash = { fg = colors.overlay0 },
+            -- The page (lua/markdown_view.lua).
+            MarkdownPageLink = { fg = colors.lavender, style = { "underline" } },
+            MarkdownPageMarker = { fg = colors.overlay1 },
+            MarkdownPageBorder = { fg = colors.overlay0 },
+            MarkdownPageCode = { fg = colors.text, bg = colors.mantle },
+            MarkdownPageCodeGround = { bg = colors.mantle },
         }
+        for level = 1, 6 do
+            local heading = level <= 2 and { fg = colors.peach, style = { "bold" } } or { fg = colors.text, style = { "bold" } }
+            groups["@markup.heading." .. level .. ".markdown"] = heading
+            groups["RenderMarkdownH" .. level] = heading
+        end
+        -- The band of H1; the other levels have none (markdown_view).
+        groups.RenderMarkdownH1Bg = { bg = band }
+        return groups
     end,
 })
 

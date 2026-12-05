@@ -71,6 +71,9 @@ function M.config(reader)
             position = "inline",
             icons = { "" },
             border = { true, false },
+            -- A band under H1 only (its colour in init.lua); the last group
+            -- serves every deeper level and has no ground.
+            backgrounds = { "RenderMarkdownH1Bg", "MarkdownHeadingNoBand" },
             border_virtual = true,
             left_pad = 1,
         },
@@ -263,7 +266,13 @@ function M.setup()
     local preview = require("md-render.preview")
     local build = preview.build_content
     preview.build_content = function(source_lines, opts)
-        return M.whole_code(build(source_lines, opts))
+        return M.page_palette(M.whole_code(build(source_lines, opts)))
+    end
+    local display = require("md-render.display_utils")
+    local apply = display.apply_content_to_buffer
+    display.apply_content_to_buffer = function(buf, ns, content, apply_opts)
+        apply(buf, ns, content, apply_opts)
+        M.code_ground(buf, ns, content)
     end
 
     -- Wrap only at a space: a path (internal/payment/client.go) or a word
@@ -274,6 +283,8 @@ function M.setup()
     -- message of gitsigns' diff panel.
     vim.o.breakat = " \t"
     local group = vim.api.nvim_create_augroup("markdown_reading", { clear = true })
+    M.page_defaults()
+    vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = M.page_defaults })
     vim.api.nvim_create_autocmd({ "BufWinEnter", "FileType" }, {
         group = group,
         callback = function(event)
@@ -333,15 +344,98 @@ function M.whole_code(content)
     end
     for _, info in ipairs(content.highlights or {}) do
         if whole[info.line] then
-            info.groups = vim.tbl_filter(function(group)
-                return group.hl ~= "Underlined"
-            end, info.groups)
+            local kept = {}
+            for _, group in ipairs(info.groups) do
+                if group.hl ~= "Underlined" then
+                    -- The colour of code stopped at the cut.
+                    if group.hl == "String" then
+                        group.end_col = -1
+                    end
+                    table.insert(kept, group)
+                end
+            end
+            info.groups = kept
         end
     end
     content.expandable_regions = vim.tbl_filter(function(region)
         return not blocks[region.start_line]
     end, content.expandable_regions or {})
     return content
+end
+
+-- md-render colours the page with groups of the whole editor: links
+-- Underlined, the marks of lists and footnotes Special, the borders of
+-- tables, rules and the bars of quotes FloatBorder (with the dark ground of
+-- floats), code String (green wherever no parser colours it). Those cannot
+-- be recoloured for the page alone, so the page gets groups of its own, in
+-- the colours the buffer has for the same things (init.lua,
+-- custom_highlights); a code block also gets its dark ground (M.code_ground).
+local page_groups = {
+    Underlined = "MarkdownPageLink",
+    Special = "MarkdownPageMarker",
+    FloatBorder = "MarkdownPageBorder",
+    String = "MarkdownPageCode",
+}
+
+function M.page_palette(content)
+    content.highlights = content.highlights or {}
+    local code_rows = {}
+    for _, block in ipairs(content.code_blocks or {}) do
+        for row = block.start_line, block.end_line do
+            code_rows[row] = true
+        end
+    end
+    local by_line = {}
+    for _, info in ipairs(content.highlights) do
+        by_line[info.line] = info
+        for _, group in ipairs(info.groups) do
+            local own = page_groups[group.hl]
+            -- String is code only on the rows of a code block (elsewhere it
+            -- is a value of the front matter).
+            if own and (own ~= "MarkdownPageCode" or code_rows[info.line]) then
+                group.hl = own
+            end
+        end
+    end
+    -- md-render marks a link with Underlined and its URL (to be clicked) when
+    -- it fills the buffer, apart from these highlights; Underlined has no
+    -- colour, so the link's own goes under it.
+    for _, link in ipairs(content.link_metadata or {}) do
+        if not link.url:find("^obsidian://") then
+            local info = by_line[link.line]
+            if not info then
+                info = { line = link.line, groups = {} }
+                table.insert(content.highlights, info)
+                by_line[link.line] = info
+            end
+            table.insert(info.groups, { col = link.col_start, end_col = link.col_end, hl = "MarkdownPageLink" })
+        end
+    end
+    return content
+end
+
+-- A code block of the page on the dark ground of code, as a band across
+-- the window, the wrapped rest of a long line too: a highlight of the text
+-- alone stopped where each line stops. md-render's own hl_eol does not
+-- reach the edge (its range ends at the last character), so the rows get
+-- line highlights, in md-render's namespace: a rebuild clears them with
+-- its own marks. The ground has no colour of text: a line highlight would
+-- put it over the colours of the code.
+function M.code_ground(buf, ns, content)
+    for _, block in ipairs(content.code_blocks or {}) do
+        for row = block.start_line, block.end_line do
+            pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, 0, { line_hl_group = "MarkdownPageCodeGround", priority = 10 })
+        end
+    end
+end
+
+-- Without a theme that sets them, the page's groups fall back to the
+-- editor-wide ones md-render uses.
+function M.page_defaults()
+    for editor, own in pairs(page_groups) do
+        vim.api.nvim_set_hl(0, own, { link = editor, default = true })
+    end
+    vim.api.nvim_set_hl(0, "MarkdownPageCodeGround", { link = "NormalFloat", default = true })
 end
 
 -- The window of a page wraps a code line longer than it between words, the

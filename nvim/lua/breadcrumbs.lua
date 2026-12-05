@@ -294,7 +294,8 @@ local function set_highlights()
         BreadcrumbField = exists("@variable.member") and "@variable.member" or "Identifier",
         BreadcrumbConstant = "Constant",
         BreadcrumbVariable = "Identifier",
-        BreadcrumbSection = "Title",
+        -- A section in the colour of the headings of a markdown file.
+        BreadcrumbSection = exists("@markup.heading.2.markdown") and "@markup.heading.2.markdown" or "Title",
         BreadcrumbModified = "DiagnosticWarn",
         BreadcrumbPin = "Special",
     }) do
