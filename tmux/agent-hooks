@@ -25,13 +25,16 @@
 #   codex    ~/.codex/hooks.json — Codex CLI; PermissionRequest → wait (без
 #            наблюдателя: экран его запроса не проверен), PostToolUse и
 #            остальные — как у Claude, без Notification и
-#            PostToolUseFailure, плюс Interrupt → done. Codex исполняет
-#            только доверенные хуки: после установки — /hooks в Codex,
-#            подтвердить.
+#            PostToolUseFailure, плюс Interrupt → done. Все — с -i: хуки
+#            всех окон Codex исполняет один общий процесс, его $TMUX_PANE
+#            не их, и attention ищет панель по cwd из JSON хука. Codex
+#            исполняет только доверенные хуки: после установки — /hooks в
+#            Codex, подтвердить.
 #
 # У обоих каждая команда с -a АГЕНТ (значок агента в дереве prefix s), а
 # SessionStart, PreToolUse, Stop (у Claude и StopFailure) и запросы
-# (PermissionRequest; у Claude ещё Elicitation, Notification) — с -i: из
+# (PermissionRequest; у Claude ещё Elicitation, Notification; у Codex —
+# все) — с -i: из
 # JSON хука attention берёт журнал сессии и считает токены контекста
 # (новый ответ агента пишется в журнал как раз перед ними), модель, а по
 # событию — что ждёт ответа (инструмент и команду или текст вопроса),
@@ -63,10 +66,14 @@ hooks_json() {
   local agent=$1
   jq -n --arg a "$attention" --arg agent "$agent" '
     # -a names the agent of the window (its icon in the tree).
-    def hook($state): { hooks: [ { type: "command", command: ($a + " " + $state + " -a " + $agent) } ] };
+    def command($state): { hooks: [ { type: "command", command: ($a + " " + $state + " -a " + $agent) } ] };
     # With -i attention reads the JSON of the hook and counts the tokens:
     # where a new answer of the agent has just been written.
-    def counted($state): hook($state + " -i");
+    def counted($state): command($state + " -i");
+    # Codex runs the hooks of all its windows in one shared process, whose
+    # TMUX_PANE is not theirs: every hook of it passes its JSON, and
+    # attention finds the pane by its cwd.
+    def hook($state): if $agent == "codex" then counted($state) else command($state) end;
     {
       SessionStart:      [ counted("start") ],
       UserPromptSubmit:  [ hook("turn") ],

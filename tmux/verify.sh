@@ -854,10 +854,62 @@ mkdir -p "$work/codex"
 "$here/agent-hooks" codex "$codex_hooks"
 "$here/agent-hooks" --check codex "$codex_hooks" || { echo "codex hooks missing after writing" >&2; exit 1; }
 same "codex events" "$(jq -r '.hooks | keys | join(" ")' "$codex_hooks")" "Interrupt PermissionRequest PostToolUse PreToolUse SessionEnd SessionStart Stop UserPromptSubmit"
-same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait -i -a codex done -a codex "
+same "codex: approval marks wait, an interrupt ends the turn" "$(jq -r '.hooks.PermissionRequest[0].hooks[0].command, .hooks.Interrupt[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||' | tr '\n' ' ')" "wait -i -a codex done -i -a codex "
 same "codex: a session start" "$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$codex_hooks" | sed 's|.*attention ||')" "start -i -a codex"
-same "codex: the tokens are counted where a new answer was written" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i "))) | .key] | sort | join(" ")' "$codex_hooks")" "PermissionRequest PreToolUse SessionStart Stop"
+# One shared process of Codex runs the hooks of all its windows: each hook
+# passes its JSON, whose cwd names the pane.
+same "codex: every hook passes its JSON (-i), for the pane by its cwd" "$(jq -r '[.hooks | to_entries[] | select(any(.value[].hooks[0].command; contains(" -i ") | not)) | .key] | join(" ")' "$codex_hooks")" ""
 if "$here/agent-hooks" --check cursor "$codex_hooks" 2>/dev/null; then echo "an unknown agent must be refused" >&2; exit 1; fi
+# Codex runs the hooks of all its windows in one shared process (codex
+# app-server daemon) with the TMUX_PANE of the pane where Codex was started
+# first, maybe Claude by now: the pane of Codex is the one where codex*
+# runs in the cwd of the hook. $work is under /var, tmux reports /private/var.
+if command -v cc >/dev/null 2>&1; then
+  [[ -x "$work/agents/codex" ]] || {
+    mkdir -p "$work/agents"
+    printf '#include <unistd.h>\nint main(void) { for (;;) pause(); }\n' > "$work/agents/wait.c"
+    cc -o "$work/agents/codex" "$work/agents/wait.c"
+  }
+  mkdir -p "$work/proj" "$work/chat"
+  tmux -L "$socket" new-session -d -s first -n agent -x 120 -y 24 -c "$work"
+  tmux -L "$socket" new-session -d -s proj -n cx -x 120 -y 24 -c "$work/proj" "$work/agents/codex"
+  tmux -L "$socket" new-window -d -t proj -n shell -c "$work/proj"
+  daemon="$(pane_of first:agent)"
+  codex_hook() {  # $1: the command; $2: cwd
+    jq -n --arg d "$2" '{hook_event_name: "PermissionRequest", cwd: $d, model: "gpt-5", tool_name: "Bash", tool_input: {command: "go test"}}' |
+      TMUX="$asock,0,0" TMUX_PANE="$daemon" "$attention" "$1" -i -a codex
+  }
+  marks() { tmux -L "$socket" list-windows -a -F '#{session_name}:#{window_name}=#{@attention}#{@agent}' | grep -E '^(first|proj):' | tr '\n' ' '; }
+  sleep 0.3
+  codex_hook wait "$work/proj"
+  same "codex: the mark in the window of its pane, not in the pane of the shared process" "$(marks)" "first:agent= proj:cx=waitcodex proj:shell= "
+  same "codex: what it waits for" "$(tmux -L "$socket" show -wv -t proj:cx @attention_what)" "Bash: go test"
+  codex_hook busy "$work/chat"
+  same "codex: no codex in that folder, no mark anywhere" "$(marks)" "first:agent= proj:cx=waitcodex proj:shell= "
+  tmux -L "$socket" new-session -d -s twin -x 120 -y 24 -c "$work/proj" "$work/agents/codex"
+  sleep 0.3
+  codex_hook done "$work/proj"
+  same "codex: two in one folder, neither of them its own pane: no mark rather than a wrong one" "$(marks)" "first:agent= proj:cx=waitcodex proj:shell= "
+  tmux -L "$socket" kill-session -t twin
+  # Codex gone before its SessionEnd: the windows of Codex without codex* are
+  # cleared, a live one keeps its marks.
+  tmux -L "$socket" set-option -w -t proj:shell @agent codex \; set-option -w -t proj:shell @agent_tokens 61k
+  codex_hook clear "$work/chat"
+  same "codex: clear without its pane, only the windows of Codex where it is gone" "$(marks)$(tmux -L "$socket" show -wv -t proj:shell @agent_tokens 2>/dev/null)" "first:agent= proj:cx=waitcodex proj:shell= "
+  codex_hook clear "$work/proj"
+  same "codex: clear of its own pane" "$(marks)" "first:agent= proj:cx= proj:shell= "
+  # Claude after Codex in one window: nothing of Codex stays with it.
+  tmux -L "$socket" set-option -w -t first:agent @agent codex \; set-option -w -t first:agent @agent_tokens 61k \; \
+    set-option -w -t first:agent @agent_window 272000 \; set-option -w -t first:agent @agent_title old
+  echo '{"hook_event_name":"SessionStart","model":"claude-opus-5-5"}' | TMUX="$asock,0,0" TMUX_PANE="$daemon" "$attention" start -i -a claude
+  same "start of another agent: nothing of the one before" "$(tmux -L "$socket" display -p -t first:agent '#{@agent}|#{@agent_model}|#{@agent_tokens}|#{@agent_window}|#{@agent_title}')" "claude|opus 5.5|||"
+  tmux -L "$socket" set-option -w -t first:agent @agent_window 1000000
+  echo '{"hook_event_name":"SessionStart","source":"compact"}' | TMUX="$asock,0,0" TMUX_PANE="$daemon" "$attention" start -i -a claude
+  same "start of the same agent (compact) keeps what it knows" "$(tmux -L "$socket" display -p -t first:agent '#{@agent}|#{@agent_window}')" "claude|1000000"
+  tmux -L "$socket" kill-session -t first \; kill-session -t proj
+else
+  echo "  cc not found: the pane of Codex by its folder not checked"
+fi
 echo "ATTENTION_OK"
 
 step "the session tree: its look and the own order of sessions (prefix s)"

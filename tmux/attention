@@ -82,6 +82,16 @@
 # же хук работает и в терминале без tmux. Без -i ввод не читается (кроме
 # line: строка состояния всегда пишет JSON).
 #
+# Codex (-a codex, -i) исполняет хуки всех своих окон в одном общем
+# процессе (codex app-server daemon), а у того $TMUX_PANE — панели, где
+# Codex запустили первым, хотя там теперь, может, Claude. Поэтому панель
+# Codex ищется по каталогу (cwd JSON хука): панель, где работает codex*, с
+# тем же текущим каталогом. Нет такой или их несколько (и $TMUX_PANE не
+# среди них) — метки нет: лучше никакой, чем в чужом окне. clear, когда
+# Codex уже вышел и панели нет, снимает окна Codex, где codex* больше нет
+# ни в одной панели. start, когда в окне сменился агент, снимает всё о
+# прежнем: модель, токены, окно контекста, заголовок.
+#
 # Состояния: wait — нужен человек (разрешение, вопрос); done — ход
 # закончен, есть что прочитать; fail — ход оборвала ошибка; busy —
 # работает. Снимает wait агент (следующий хук) или, после ask, ответ в
@@ -98,10 +108,10 @@ command=${1-}
 [[ -n $command ]] || { print -u2 -r -- "attention: wait|ask|done|busy|turn|fail|start|sub|clear|seen|status|list|tokens|line"; exit 2 }
 shift
 
-target=${TMUX_PANE-} arg= input=0 agent=
+target=${TMUX_PANE-} arg= input=0 agent= pinned=
 while (( $# )); do
   case $1 in
-    -t) target=$2; shift 2 ;;
+    -t) target=$2 pinned=1; shift 2 ;;
     -i) input=1; shift ;;
     -a) agent=$2; shift 2 ;;
     *) if [[ $command == (watch|tokens|sub|next) && -z $arg ]]; then arg=$1; shift
@@ -240,12 +250,30 @@ limits() {
 # переписанного файла (git pull, правка), исполнил бы обрывки. Блок
 # разбирается целиком до запуска — дальше файл не читается.
 {
+# JSON хука — одним чтением: из него и панель Codex, и поля ниже.
+json=
+(( input )) && json=$(cat)
+# Панель Codex — по каталогу, не по $TMUX_PANE общего процесса Codex
+# (выше, в начале). ${dir:A}: tmux даёт настоящие пути (/private/var).
+if [[ $agent == codex && -z $pinned && -n $json ]]; then
+  dir=$(jq -r '.cwd // empty' <<< $json 2>/dev/null)
+  if [[ -n $dir ]]; then
+    panes=(${(f)"$(tmux list-panes -a -F $'#{pane_id}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null |
+      awk -F'\t' -v d="${dir:A}" '$2 ~ /^codex/ && $3 == d { print $1 }')"})
+    if (( $#panes == 1 )); then target=$panes[1]
+    elif (( ! ${panes[(Ie)$target]} )); then target=; fi
+  fi
+fi
 case $command in
   wait|ask|done|busy|turn|fail|start)
     [[ -n $target ]] || exit 0
     read_opts window_id $win_keys $limit_keys
     win=${cur[window_id]}
     [[ -n $win ]] || exit 0   # панели нет
+    # Новый агент в окне (Codex сменили на Claude): всё о прежнем снимается.
+    if [[ $command == start && -n $agent && ${cur[@agent]} != "$agent" ]]; then
+      for k in $win_keys; do want[$k]=; done
+    fi
     [[ -n $agent ]] && want[@agent]=$agent
     # JSON хука: журнал, модель и — по событию — что ждёт ответа
     # (инструмент и его главный аргумент: команда, имя файла, адрес,
@@ -253,7 +281,7 @@ case $command in
     # сессии. Пробелы и переводы строк сжаты; обрезает дерево.
     what= model= title= last= error= details=
     if (( input )); then
-      fields=("${(@f)$(jq -r "$jq_short"'
+      fields=("${(@f)$(jq -r <<< $json "$jq_short"'
         (.transcript_path // ""),
         (if .tool_name then
            .tool_name + ((.tool_input // {})
@@ -356,10 +384,17 @@ case $command in
     done
     ;;
   clear)
-    [[ -n $target ]] || exit 0
-    read_opts $win_keys
-    for option in $win_keys; do want[$option]=; done
-    write
+    targets=($target)
+    if [[ -z $target && $agent == codex && -n $json ]]; then
+      # Codex уже вышел, панели по каталогу нет: окна Codex без codex*.
+      targets=(${(f)"$(tmux list-panes -a -F '#{window_id} #{?#{m:codex*,#{pane_current_command}},1,0} #{@agent}' 2>/dev/null |
+        awk '$3 == "codex" { seen[$1] = 1; if ($2) alive[$1] = 1 } END { for (w in seen) if (!alive[w]) print w }')"})
+    fi
+    for target in $targets; do
+      read_opts $win_keys
+      for option in $win_keys; do want[$option]=; done
+      write
+    done
     ;;
   sub)
     [[ -n $target ]] || exit 0
