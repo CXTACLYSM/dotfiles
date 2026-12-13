@@ -381,6 +381,20 @@ do
     assert(vim.wait(3000, function() return require("panel_git").watched() == root end, 10),
         "the panel watch follows :cd: " .. tostring(require("panel_git").watched()))
     vim.cmd.edit(root .. "/a.txt")
+    local columns = vim.o.columns
+    local function check_panel_width(expected)
+        local width
+        assert(vim.wait(2000, function()
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "neo-tree" then
+                    width = vim.api.nvim_win_get_width(win)
+                    return true
+                end
+            end
+        end, 10), "expected a file panel after Neotree show")
+        assert(width == expected, ("panel at %d columns: expected %d, got %d"):format(vim.o.columns, expected, width))
+    end
+    vim.o.columns = 80
     vim.cmd("Neotree show reveal left")
     local git = require("neo-tree.git")
     -- The status letters neo-tree keeps for a file: ".M" changed, "M." staged.
@@ -389,6 +403,7 @@ do
         return worktree and worktree.status and (worktree.status[root .. "/" .. name] or "clean") or "no status yet"
     end
     assert(vim.wait(5000, function() return letters("a.txt") ~= "no status yet" end, 10), "neo-tree ran no git status")
+    check_panel_width(24)
     -- Buffer switches with the panel open: the panel follows the file.
     for index = 1, 6 do
         vim.cmd.edit(root .. (index % 2 == 0 and "/a.txt" or "/sub/b.txt"))
@@ -445,6 +460,11 @@ do
         .. drawn("c.txt"))
 
     vim.cmd("Neotree close")
+    vim.o.columns = 160
+    vim.cmd("Neotree show reveal left")
+    check_panel_width(36)
+    vim.cmd("Neotree close")
+    vim.o.columns = columns
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
         if vim.startswith(vim.api.nvim_buf_get_name(buf), root) then
             vim.api.nvim_buf_delete(buf, { force = true })

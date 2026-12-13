@@ -304,7 +304,9 @@ require("neo-tree").setup({
     },
     window = {
         position = "left",
-        width = 36,
+        width = function()
+            return math.min(36, math.floor(vim.o.columns * 0.30))
+        end,
         mappings = {
             -- Space stays the leader inside the panel too.
             ["<space>"] = "none",
